@@ -17,6 +17,7 @@ from ._camera_layer_ops import (
     _camera_pdv_identity, _camera_visual_state_key, QCV_CAMERA_FIELDS,
 )
 from ._i18n import tr
+from ._compat import QC, _enum
 from qgis.core import QgsField, QgsFields
 import json
 
@@ -90,7 +91,7 @@ def duplicate_viewpoint(owner):
         options.driverName = 'GPKG'
         options.layerName = 'qcalview_trials'
         result = QgsVectorFileWriter.writeAsVectorFormatV3(target, path, project.transformContext(), options)
-        if result[0] != QgsVectorFileWriter.NoError:
+        if result[0] != _enum(QgsVectorFileWriter, 'WriterError', 'NoError'):
             message = tr('Unable to write trial GeoPackage. %1').replace('%1', result[1])
             _camera_set_status(owner, message, '#b33')
             return
@@ -150,8 +151,7 @@ def move_trial_on_map(owner):
         else:
             _camera_set_status(owner, 'Unable to move the viewpoint trial.', '#b33')
 
-    from qgis.PyQt.QtCore import Qt
-    tool_button = Qt.MouseButton.LeftButton if hasattr(Qt, 'MouseButton') else Qt.LeftButton
+    tool_button = QC.Qt_MouseButton_LeftButton
     tool.canvasClicked.connect(move)
     canvas.setMapTool(tool)
     _camera_set_status(owner, 'Click the new trial position on the map.', '#386a8e')

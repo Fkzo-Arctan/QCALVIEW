@@ -1138,14 +1138,14 @@ class _ImageViewer(QDialog):
                     mb.pushSuccess(tr('QCALVIEW'), tr('Viewpoint state recorded in the QGIS project. Save the project file (Ctrl+S) to keep it on disk.'))
                 else:
                     mb.pushWarning(tr('QCALVIEW'), tr('Viewpoint was not fully saved. Check the PDV status and QCALVIEW log; commit existing QGIS layer edits if necessary.'))
-            except Exception:
-                pass
+            except Exception as exc:
+                _qcv_suppress(exc, 'core/_utils_ops.py:save-viewpoint-notification')
         except Exception as exc:
             _qcv_suppress(exc, 'core/_utils_ops.py:save-viewpoint-state')
             try:
                 owner.iface.messageBar().pushWarning(tr('QCALVIEW'), tr(f'Viewpoint save failed: {exc}'))
-            except Exception:
-                pass
+            except Exception as notify_exc:
+                _qcv_suppress(notify_exc, 'core/_utils_ops.py:save-viewpoint-error-notification')
 
     def _new_view(self):
         owner = getattr(self, '_owner', None)

@@ -3778,8 +3778,8 @@ def _feature_local_style(self, base_sty, feat):
                 qcv_log('QGIS 3D layer %s FID %s: %s' %
                         (getattr(base_sty.layer, 'name', lambda: '?')(),
                          getattr(feat, 'id', lambda: '?')(), exc), '3D/QGIS', 'WARNING')
-            except Exception:
-                pass
+            except Exception as log_exc:
+                _qcv_suppress(log_exc, 'core/_render_ops.py:log-feature-3d-style')
             return None
 
     if base_sty is None or feat is None or (not bool(getattr(base_sty, 'use_qgis_style', True))):
@@ -4331,9 +4331,10 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
     # Layer opacity applies to its visible surface once. Resolve its front
     # fragments first so back faces and overlapping facets cannot stack alpha.
     opacity_faces = [face for face in alpha_faces if (face.get('fill_spec') or {}).get('opacity_layer')]
-    work_faces = ([(face, 'opaque') for face in opaque_faces]
-                  + [(face, 'opacity_depth') for face in opacity_faces]
-                  + [(face, 'alpha') for face in alpha_faces])
+    PASS_OPAQUE, PASS_OPACITY_DEPTH, PASS_ALPHA = 0, 1, 2
+    work_faces = ([(face, PASS_OPAQUE) for face in opaque_faces]
+                  + [(face, PASS_OPACITY_DEPTH) for face in opacity_faces]
+                  + [(face, PASS_ALPHA) for face in alpha_faces])
     opacity_tiles = {}
 
     processed = 0
@@ -4342,7 +4343,7 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
     _MIB_local = 1024 * 1024
 
     for face_index, (face, render_pass) in enumerate(work_faces):
-        alpha_pass = render_pass != 'opaque'
+        alpha_pass = render_pass != PASS_OPAQUE
         if owner is not None and face_index and (face_index % 512) == 0:
             try:
                 snap = memory_snapshot()
@@ -4545,12 +4546,12 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
                             if layer_tiles is not None:
                                 tile_id = (tile_x, tile_y)
                                 tile = layer_tiles.get(tile_id)
-                                if render_pass == 'opacity_depth' and tile is None:
+                                if render_pass == PASS_OPACITY_DEPTH and tile is None:
                                     tile = layer_tiles[tile_id] = np.full((tile_px, tile_px), np.inf, dtype=np.float32)
                                 if tile is None:
                                     continue
                                 nearest = tile[ty0-tile_y:ty1-tile_y+1, tx0-tile_x:tx1-tile_x+1]
-                                if render_pass == 'opacity_depth':
+                                if render_pass == PASS_OPACITY_DEPTH:
                                     np.minimum(nearest, zv, out=nearest, where=mv)
                                     continue
                                 mv &= zv <= nearest
@@ -4595,7 +4596,7 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
                                 mv &= aa == 255
                                 sl_depth[mv] = zv[mv]
                                 sl_rgba[mv] = cols[mv]
-        if render_pass != 'opacity_depth':
+        if render_pass != PASS_OPACITY_DEPTH:
             processed += 1
 
     if owner is not None:

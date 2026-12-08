@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/images/qcalview-banner.webp" alt="QCALVIEW – Overlay photos and georeferenced GIS data" width="100%">
+  <img src="docs/images/qcalview-banner.webp" alt="QCALVIEW - Overlay photos and georeferenced GIS data" width="100%">
 </p>
 
 # QCALVIEW | 40.60
 
 **Visual Simulation & Geomatics for QGIS**
 
-QCALVIEW is an open-source QGIS plugin developed by **Fabrice Kerzerho – ArcTan°** for photographic viewpoint calibration, visual simulation, projected GIS overlays and landscape visualisation directly within QGIS.
+QCALVIEW is an open-source QGIS plugin developed by **Fabrice Kerzerho - ArcTan°** for photographic viewpoint calibration, visual simulation, projected GIS overlays and landscape visualisation directly within QGIS.
 
 It connects georeferenced photographs and panoramas with GIS data, enabling users to assess spatial relationships, terrain visibility and proposed developments from an observer's viewpoint.
 
@@ -27,6 +27,12 @@ It connects georeferenced photographs and panoramas with GIS data, enabling user
 - Viewpoint-specific visual settings and composite image export.
 - Interactive calibration aids and monoplotting tools.
 
+## Compatibility and reliability fixes
+
+- Qt5/Qt6 enum compatibility fixes for viewpoint trial creation and map interaction.
+- Recoverable exceptions are logged instead of silently discarded in selected workflows.
+- Explicit rendering pass identifiers avoid false hardcoded-password warnings without changing rendering logic.
+
 ## What's new in 40.60
 
 ### Native 3D geometries and elevation
@@ -45,7 +51,7 @@ Relief representation and terrain occlusion are now controlled independently. Av
 | Opaque | Fill the visible terrain surface. |
 | Wireframe | Overlay a terrain grid with adjustable spacing in metres. |
 | Edges only | Display the terrain silhouette and visible depth discontinuities. |
-| Skyline | Display only the terrain–sky boundary. |
+| Skyline | Display only the terrain-sky boundary. |
 
 Pinhole, cylindrical and equirectangular projections share terrain intersection calculations. Interpolation between DEM cells reduces stepping artefacts in wireframe rendering.
 
@@ -112,10 +118,10 @@ See [Current limitations](docs/limitations.md). Some advanced tools remain restr
 - [Licensing notes](docs/LICENSING.md)
 - [Changelog](CHANGELOG.md)
 
-The repository manuals and changelog may describe earlier releases; the release notes document the changes introduced in 40.60.
+See the changelog for the changes introduced in 40.60 and the 40.60 maintenance update.
 
 ## Licence
 
-QCALVIEW is licensed under the [GNU GPL v3.0 or later](LICENSE). Copyright © 2026 Fabrice Kerzerho – ArcTan°.
+QCALVIEW is licensed under the [GNU GPL v3.0 or later](LICENSE). Copyright © 2026 Fabrice Kerzerho - ArcTan°.
 
 Redistributions should retain the applicable attribution described in [NOTICE](NOTICE). QCALVIEW, ArcTan° and their associated logos and visual identity are subject to the [trademark policy](TRADEMARKS.md).

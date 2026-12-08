@@ -462,7 +462,7 @@ class ModuleManager:
                         count = len(self._services[spec.identifier][2].algorithms())
                         text += '  |  {} algorithmes'.format(count)
                     except Exception:
-                        pass
+                        LOG.debug('Unable to count Processing algorithms', exc_info=True)
                 label = QLabel(text, dock)
                 label.setObjectName('qcvModuleServiceBadge')
                 label.setWordWrap(True)

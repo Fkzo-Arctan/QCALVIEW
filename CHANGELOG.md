@@ -27,6 +27,12 @@ All notable changes to the public releases of QCALVIEW are documented here.
 - Supported QGIS 2D layer symbology supplies line and fill styles for projected geometries; opacity is applied once to visible solid-colour surfaces.
 - Terrain-based elevation handling is enabled by default for new projects.
 
+### Fixed
+
+- Qt5/Qt6 enum compatibility for viewpoint trial creation and map interaction.
+- Log recoverable exceptions in project state, rendering, viewpoint notifications and module status.
+- Replace string-based rendering pass identifiers with named integer identifiers without changing rendering behaviour.
+
 ### Compatibility and migration
 
 - Targets QGIS 3.44.x (Qt5) and QGIS 4.x (Qt6).

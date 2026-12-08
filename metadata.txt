@@ -17,4 +17,4 @@ deprecated=False
 tags=photomontage,visualisation,viewpoint,photography,panorama,geomatics,GIS,QGIS
 server=False
 hasProcessingProvider=yes
-changelog=40.60: Native 3D geometry Z support, altitude and extrusion modes, terrain representation and occlusion improvements, viewpoint trial duplication, and optional module management.
+changelog=40.60: Native 3D geometry Z support, altitude and extrusion modes, terrain representation and occlusion improvements, viewpoint trial duplication, and optional module management. Includes Qt5/Qt6 enum compatibility fixes and improved logging of recoverable exceptions.

@@ -153,8 +153,8 @@ def project_capture_global_relief(self):
     try:
         lyr = self.cmb_occ_dem.currentLayer()
         out['occ_dem_layer_id'] = str(lyr.id()) if lyr is not None else ''
-    except Exception:
-        pass
+    except Exception as exc:
+        _qcv_suppress(exc, 'core/_project_state.py:save-occlusion-raster')
     return out
 
 
