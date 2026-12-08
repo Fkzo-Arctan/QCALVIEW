@@ -85,8 +85,6 @@ def _proj_grid_uv(proj_name, W, H, HFOV, VFOV, is360, alpha_deg, beta_deg):
         return None
 
 
-
-
 def _nice_rounded_step(span_value, target_ticks=10):
     try:
         span = abs(float(span_value))
@@ -178,25 +176,18 @@ def _draw_calib_grid(self, p, cam_pt, cam_z, cam_crs, proj, W, H, yaw_eff, pitch
     pen = QPen(self._calib_color); pen.setWidth(int(self.spin_calib_width.value()))
     p.setPen(pen)
     yr = math.radians(yaw_eff)
-    fxy = (math.sin(yr), math.cos(yr))          
-    rxy = (math.cos(yr), -math.sin(yr))         
+    fxy = (math.sin(yr), math.cos(yr))
+    rxy = (math.cos(yr), -math.sin(yr))
     Cx = cam_pt.x() + D * fxy[0]
     Cy = cam_pt.y() + D * fxy[1]
-    # Calibration grid is based on ground Z, not on the absolute camera Z.
-    if self.cb_alt_absolute.isChecked():
-        try:
-            cam_ground_z = float(z_sampler(cam_pt)) if z_sampler is not None else 0.0
-        except Exception:
-            cam_ground_z = 0.0
-    else:
-        cam_ground_z = cam_z - float(self.d_camheight.value())
+    cam_ground_z = cam_z - float(self.d_camheight.value())
     Z0 = cam_ground_z
     if self.cb_calib_snap_dem.isChecked() and z_sampler is not None:
         try:
             Z0 = float(z_sampler(QgsPointXY(Cx, Cy)))
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_gcp_ops.py:206")
-    Z0 += dz  
+    Z0 += dz
 
 
     def proj_xy_z(x, y, z):
@@ -310,7 +301,7 @@ def _draw_calib_grid(self, p, cam_pt, cam_z, cam_crs, proj, W, H, yaw_eff, pitch
             Q = (Cx + half_x * rxy[0], Cy + half_x * rxy[1], z)
             draw_seg(P, Q)
 
-    else:  
+    else:
 
         half_x = Lx * 0.5; half_y = max(Ly, S) * 0.5; half_z = Hz * 0.5
         zc = Z0 + half_z
@@ -322,9 +313,9 @@ def _draw_calib_grid(self, p, cam_pt, cam_z, cam_crs, proj, W, H, yaw_eff, pitch
         V000 = V(-1,-1,-1); V100 = V(1,-1,-1); V110 = V(1,1,-1); V010 = V(-1,1,-1)
         V001 = V(-1,-1, 1); V101 = V(1,-1, 1); V111 = V(1,1, 1); V011 = V(-1,1, 1)
         edges = [
-            (V000, V100), (V100, V110), (V110, V010), (V010, V000),  
-            (V001, V101), (V101, V111), (V111, V011), (V011, V001),  
-            (V000, V001), (V100, V101), (V110, V111), (V010, V011)   
+            (V000, V100), (V100, V110), (V110, V010), (V010, V000),
+            (V001, V101), (V101, V111), (V111, V011), (V011, V001),
+            (V000, V001), (V100, V101), (V110, V111), (V010, V011)
         ]
         for P, Q in edges:
             draw_seg(P, Q)
@@ -433,7 +424,7 @@ def _on_map_pick_pdv_center(self, map_pt):
 
 def _start_add_gcp(self):
 
-    self._adding_gcp_uv = (0, 0)  
+    self._adding_gcp_uv = (0, 0)
     self.lbl_info.setText(tr('Add GCP: click in the photo first, then on the map…'))
 
 def _delete_gcp(self):
@@ -466,12 +457,12 @@ def _ensure_fov_rubberbands(self):
 
     if not hasattr(self, "_rb_dir") or self._rb_dir is None:
         self._rb_dir = QgsRubberBand(canvas, QC.QgsWkbTypes_GeometryType_LineGeometry)
-        self._rb_dir.setColor(QColor(200, 60, 60, 220))  
+        self._rb_dir.setColor(QColor(200, 60, 60, 220))
         self._rb_dir.setWidth(2)
 
     if not hasattr(self, "_rb_fov") or self._rb_fov is None:
         self._rb_fov = QgsRubberBand(canvas, QC.QgsWkbTypes_GeometryType_PolygonGeometry)
-        self._rb_fov.setColor(QColor(60, 120, 220, 80))  
+        self._rb_fov.setColor(QColor(60, 120, 220, 80))
         self._rb_fov.setWidth(2)
 
 def _connect_fov_signals(self):
@@ -546,7 +537,6 @@ def _solve_camera(self):
     cam_crs = cam_layer.crs()
 
 
-
     cam_ground_z = 0.0
     dem_layer = self.cmb_dem.currentLayer()
     z_sampler = None
@@ -558,8 +548,7 @@ def _solve_camera(self):
             cam_ground_z = float(z_sampler(QgsPointXY(cam_pt.x(), cam_pt.y())))
         except Exception:
             cam_ground_z = 0.0
-    from ._vertical_reference import camera_z
-    cam_z = camera_z(cam_ground_z, self.d_camheight.value(), self.cb_alt_absolute.isChecked())
+    cam_z = cam_ground_z + float(self.d_camheight.value())
 
 
     W_full, H_full = int(self.spin_w.value()), int(self.spin_h.value())
@@ -585,7 +574,7 @@ def _solve_camera(self):
         self.lbl_info.setText(tr('Select at least one parameter (Yaw/Pitch/Roll/HFOV).'))
         return
     if is_proj_360:
-        params0[3] = 360.0  
+        params0[3] = 360.0
 
 
         if 3 in idxs:
@@ -610,7 +599,7 @@ def _solve_camera(self):
             du = (uv[0]-g['u']); dv = (uv[1]-g['v'])
             dx = g['x'] - cam_pt.x(); dy = g['y'] - cam_pt.y()
             dist = (dx*dx + dy*dy) ** 0.5
-            w = max(1e-6, dist)      
+            w = max(1e-6, dist)
             sse  += w * (du*du + dv*dv)
             wsum += w
             n += 1
@@ -619,12 +608,12 @@ def _solve_camera(self):
 
     def nelder_mead(f, x_init, step=2.0, max_iter=250, tol=0.5):
         import numpy as np
-        x = np.array(x_init, dtype=float)   
+        x = np.array(x_init, dtype=float)
         n = x.size
         simplex = [x]
         for i in range(n):
             xi = x.copy()
-            xi[i] += (step if i < 3 else max(1.0, step))  
+            xi[i] += (step if i < 3 else max(1.0, step))
             simplex.append(xi)
         simplex = np.array(simplex)
         vals = np.array([f(s) for s in simplex])
@@ -661,7 +650,6 @@ def _solve_camera(self):
         return simplex[0], vals[0]
 
 
-
     x_opt, err = nelder_mead(reproj_rms, x_init=x0_vec, step=2.0, max_iter=250, tol=0.5)
 
     yaw, pitch, roll, HFOV = params_full(x_opt)
@@ -678,7 +666,7 @@ def _solve_camera(self):
         HFOV = 360.0
         self.d_hfov.blockSignals(True)
         self.d_hfov.setValue(360.0)
-        self.d_hfov.setEnabled(False)  
+        self.d_hfov.setEnabled(False)
         self.d_hfov.blockSignals(False)
     else:
         self.d_hfov.blockSignals(True)
@@ -848,8 +836,7 @@ def _on_map_pick_set_view(self, map_pt):
                     z_sampler, _ = self._make_z_sampler(dem_layer, work_crs)
                     z_cam_ground = float(z_sampler(QgsPointXY(cam_pt.x(), cam_pt.y())))
                     z_tgt = float(z_sampler(QgsPointXY(pt_work.x(), pt_work.y())))
-                    from ._vertical_reference import camera_z
-                    cam_z = camera_z(z_cam_ground, self.d_camheight.value(), self.cb_alt_absolute.isChecked())
+                    cam_z = z_cam_ground + float(self.d_camheight.value())
                     dist_xy = math.hypot(dx, dy)
                     if dist_xy > 1e-6:
                         pitch_deg = math.degrees(math.atan2(z_tgt - cam_z, dist_xy))
@@ -1023,7 +1010,7 @@ class MapPointTool(QgsMapTool):
         self.on_pick = on_pick
     def canvasReleaseEvent(self, ev):
         pt = self.canvas.getCoordinateTransform().toMapCoordinates(ev.pos().x(), ev.pos().y())
-        self.on_pick(pt)        
+        self.on_pick(pt)
 
 def _image_click_to_full_uv(self, x, y):
     if self.last_preview is None:
@@ -1046,6 +1033,9 @@ def _dispatch_image_uv_click(self, u, v):
     if mode == "mapray":
         self._handle_image_navigation_click_uv(u, v)
         return True
+    if mode == 'photo_digitize':
+        controller = getattr(self, '_photo_digitize', None)
+        return bool(controller is not None and controller.accept_uv(u, v))
     if mode == "monoplot_ground":
         try:
             return bool(self._monoplot_handle_image_click_uv(u, v))

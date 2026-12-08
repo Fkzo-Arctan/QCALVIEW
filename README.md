@@ -1,77 +1,50 @@
-<p align="center">
-  <img src="docs/images/qcalview-banner.webp" alt="QCALVIEW - Overlay photos and vector data" width="100%">
-</p>
+# QCALVIEW 40.60
 
-# QCALVIEW | 40.22
+**Visual simulation & geomatics for QGIS — ArcTan°**
 
-**Visual Simulation & Geomatics for QGIS**
+QCALVIEW is an open-source plugin for photographic viewpoint calibration and projection of georeferenced vector and raster layers into an observer-based view. It supports rectilinear, cylindrical and equirectangular projections, terrain and surface occlusion, schematic visualisation and image export.
 
-QCALVIEW is an open-source QGIS plugin developed by **Fabrice Kerzerho - ArcTan°** for photographic viewpoint calibration, visual simulation, projected GIS overlays and rapid landscape representations directly inside QGIS.
+Release 40.60 targets QGIS 3.44 (Qt5) and QGIS 4.x (Qt6). A suitable metric projected CRS and an explicitly selected terrain raster are required for rendering. NumPy is required in the QGIS Python environment; GDAL is used for terrain workflows. Pillow is optional for photo metadata and EXIF export. Optional add-ons, including Processing tools, are installed separately; only install add-ons from trusted sources, as they execute Python code in QGIS.
 
-- Project: https://qcalview.com
-- ArcTan°: https://arctan.fr
-- Contact: contact@arctan.fr
+- [Official website and documentation](https://qcalview.com)
+- [Source code](https://github.com/Fkzo-Arctan/QCALVIEW)
+- [Report an issue](https://github.com/Fkzo-Arctan/QCALVIEW/issues)
+- [Official QGIS plugin repository](https://plugins.qgis.org/plugins/QCALVIEW/)
 
+## Installation
 
-## Python dependencies
+In QGIS, open **Plugins > Manage and Install Plugins**. Install QCALVIEW from the official QGIS plugin repository once it is published, or use **Install from ZIP** to install this package locally.
 
-QCALVIEW uses NumPy and QGIS PyQt. Pillow (PIL) is optional and is used for EXIF metadata export; other functionality does not require EXIF writing.
+## Nouveautés et utilisation
 
-## Rendering prerequisite
+Extension QGIS pour caler des images et projeter des données géoréférencées. La version 40.60 est destinée à QGIS 3.44 et 4.x.
 
-**Terrain raster required for rendering.** QCALVIEW requires an explicitly selected DEM/DTM/DSM raster in **Relief > Raster MNT/MNS** before any preview or visual export can be rendered. Merely having a raster in the QGIS project is not sufficient.
+Les géométries comportant des Z natifs peuvent être projetées à partir de leurs altitudes par sommet, en mode absolu ou relatif au terrain. Les modes d'altitude par attribut et d'extrusion (vers le haut, vers le bas, selon le signe, jusqu'au terrain ou sans extrusion) permettent de représenter les volumes selon les paramètres de la couche. Vérifiez la référence verticale, les unités et la validité des Z avant le rendu.
 
-## Compatibility
+## Relief
 
-- QGIS 3.44.x / Qt5
-- QGIS 4.x / Qt6
+- **Aucun** garde la photographie et les couches projetées. La case **Occultation par le relief** permet de masquer les parties cachées des couches.
+- **Opaque** remplit la surface visible du terrain.
+- **Wireframe** projette sur le terrain une grille espacée en mètres. La photo reste visible entre les traits.
+- **Arêtes seulement** superpose la silhouette et les ruptures de profondeur visibles sur le terrain.
+- **Ligne d’horizon** superpose uniquement la limite relief–ciel.
 
-## Release status
+Les trois projections, PINHOLE, EQUIRECTANGULAR et CYLINDRICAL, utilisent le même calcul d’intersection avec le terrain. L’interpolation entre les cellules du MNT limite les marches dans le filaire. L’espacement des mailles règle la densité du tracé. Le MNT détermine le drapage. Si un MNS séparé fournit des altitudes de surface, il sert au masquage. Les rasters de hauteurs relatives nécessitent une conversion explicite en altitudes de surface.
 
-QCALVIEW 40.22 extends the stable QGIS plugin with Multi-View while retaining the 40.21 rendering and project-state behaviour. Core calibration, projected-layer, terrain, viewer and export workflows are available as regular plugin functionality. Some optional advanced tools remain explicitly marked as experimental and may still evolve. Results should always be checked on representative projects before production use.
+Les projets précédemment enregistrés en *Transparent (occlusion)* s’ouvrent en *Aucun* avec l’occultation active. Les anciens réglages *Lignes de crête* et *Arêtes supérieures* sont repris en *Arêtes seulement*. La forme des tracés peut changer, car ce mode repère les ruptures visibles en profondeur.
 
-The Experimental Tools tab currently exposes:
+## Calage et projections
 
-- Projection grid
-- Azimuth ruler
-- Interactive monoplotting
+**Ouvrir le PDV sélectionné** charge le point sélectionné dans la couche caméra. La sélection reste disponible dans QGIS. Quand vous changez de PDV dans la visionneuse active, le panneau principal reprend la photo et les paramètres de ce PDV. **Dupliquer comme essai** crée un GeoPackage à la première duplication et ajoute les copies suivantes dans la même couche d’essais. **Déplacer l’essai sur la carte** déplace la copie. La Multi-vue permet de comparer les cadrages existants. Enregistrez le projet QGIS pour conserver aussi la configuration visuelle des essais.
 
-Other internal development modules remain unavailable in public builds.
+Le style d’une couche projetée peut être appliqué au projet ou au PDV courant. Le mode d’extrusion **Sens donné par le signe de l’attribut** accepte une montée positive, une descente négative et une surface à zéro. Les modes de hauteur hérités gardent leur interprétation. L’export composite courant affiche le PDV, la photo et l’état courant utilisé.
 
-## Multi-View (40.22)
+Avec **QGIS — Hériter d’Élévation / Vue 3D**, le résumé signale une extrusion définie par un champ ou une expression. La symbologie 2D fournit le tracé et les aplats. Sur les faces de couleur unie, l’opacité du style s’applique une fois à la surface visible de la couche. Les nouveaux projets démarrent avec **Utiliser le MNT/MNS pour les altitudes** activé.
 
-QCALVIEW can open up to four viewpoint viewers simultaneously. Each viewer keeps its own temporary camera state and can be reassigned to another viewpoint. Clicking a viewer makes it active and synchronizes the QCALVIEW cockpit with that viewer.
+## Vérifications avant utilisation sur un projet de production
 
-Two presentation modes are available: independent windows and an integrated Quad View. Rendering remains centrally coordinated and sequential. Camera-only changes such as azimuth, pitch, roll or FOV refresh only the active viewer. Shared-scene edits, such as changes to projected QGIS objects, are propagated to the other open views through lightweight secondary passes followed by high-quality refinement. Heavy geometry/overlay caches remain shared by the QCALVIEW core, with a bounded cache of up to four decoded photo sources to avoid repeated disk decoding while switching terminals.
+Vérifier sur une copie du projet la reprise des anciens modes de relief, le passage entre deux PDV et la concordance entre aperçu et export. Pour l’occultation, contrôler un trait et un volume devant et derrière un obstacle, la superposition du plan masse au sol, des façades opaques et deux objets partiellement transparents. Rejouer le test avec et sans MNS séparé, dans les trois projections et sur le raccord d’un panorama 360°.
 
-Each viewer provides **Save viewpoint state**, which writes the same parameters + visual state as the former dock button, but explicitly for the viewpoint assigned to that viewer. In Quad View the interface switches to a compact per-view command strip and hides the large information side panel; full controls remain available in separate-window mode. Multi-View layout, assigned viewpoints and temporary camera states are stored in the QGIS project.
+## Installation et licence
 
-## Absolute camera altitude and vertical reference (40.22)
-
-The **Absolute alt. / Alt. absolue** checkbox next to **Alt./Z** switches the active viewpoint between the historical **DEM elevation + camera height** interpretation (unchecked, default) and a direct **absolute camera elevation** (checked). The mode is saved individually in the `qcv_altabs` field; use **Create QCALVIEW fields** for previously existing viewpoint layers.
-
-In **Settings > Variables > Vertical reference**, use the **QGIS project vertical CRS** (default) or explicitly select a **vertical EPSG CRS for QCALVIEW**. The project setting must be valid before enabling absolute altitude. QCALVIEW never assumes that the DEM's horizontal CRS also defines its vertical datum. When DEM/camera vertical references differ, no height conversion or certified elevation comparison is performed. When the raster's vertical reference is unspecified, the reported difference (ΔZ) is *indicative only*.
-
-QCALVIEW does not apply QNH, geoid or other vertical datum transformations. Always verify the source photo's elevation datum before using absolute heights.
-
-**Language fix:** QCALVIEW translations are now scoped to the plugin, avoiding interference with QGIS native menus and context actions.
-
-## Coordinate systems
-
-A projected project CRS with metric units is recommended for QCALVIEW calculations. Source viewpoint and vector layers may use another correctly declared CRS, including geographic CRS such as EPSG:4326; QGIS on-the-fly transformation is used where supported.
-
-## Current limitations
-
-Pinhole rendering is currently the most mature path. Cylindrical and equirectangular rendering remain experimental, especially for very large scenes, dense textures, depth/occlusion and high-resolution output. Very large images, terrain models and dense vector layers can require substantial memory.
-
-See [Current limitations](docs/limitations.md).
-
-## Documentation
-
-See `docs/`  or https://qcalview.com/DOCS/#/ for the user manuals, current limitations and licensing notes.
-
-## Licence
-
-QCALVIEW is licensed under the [GNU GPL v3.0 or later](LICENSE). Copyright © 2026 Fabrice Kerzerho - ArcTan°.
-
-Redistributions should retain the applicable attribution described in [NOTICE](NOTICE). QCALVIEW, ArcTan° and their associated logos/visual identity are subject to the [trademark policy](TRADEMARKS.md).
+Installez QCALVIEW depuis le dépôt officiel des extensions de QGIS après sa publication, ou installez cette archive ZIP depuis le gestionnaire d’extensions de QGIS. Les modules complémentaires, dont les outils Processing, sont gérés séparément. N’installez que des modules provenant de sources fiables. NumPy est requis ; GDAL est utilisé pour les traitements du relief et Pillow est facultatif pour les métadonnées photographiques et l’export EXIF. Code sous GNU GPL-3.0-or-later. Voir `LICENSE`, `NOTICE` et `TRADEMARKS.md`. Site officiel : https://qcalview.com.

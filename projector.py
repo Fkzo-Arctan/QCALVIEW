@@ -31,7 +31,7 @@ def _basis_from_yaw_pitch_roll(yaw_deg, pitch_deg, roll_deg):
     cy = math.cos(yaw); sy = math.sin(yaw)
     cp = math.cos(pitch); sp = math.sin(pitch)
 
-    f = [sy*cp, cy*cp, sp]  
+    f = [sy*cp, cy*cp, sp]
     world_up = [0.0, 0.0, 1.0]
 
     r0 = _normalize(_cross(f, world_up))
@@ -142,9 +142,9 @@ def project_point(cam_pt, cam_z, pt, tr,
     r, u, f = _basis_from_yaw_pitch_roll(yaw, pitch, roll)
 
 
-    xc = _dot([dx,dy,dz], r)   
-    yc = _dot([dx,dy,dz], f)   
-    zc = _dot([dx,dy,dz], u)   
+    xc = _dot([dx,dy,dz], r)
+    yc = _dot([dx,dy,dz], f)
+    zc = _dot([dx,dy,dz], u)
 
     W = int(width); H = int(height)
     if W <= 1 or H <= 1:
@@ -161,13 +161,13 @@ def project_point(cam_pt, cam_z, pt, tr,
         v_img = H*0.5 - fy * (zc / yc)
         return (u_img, v_img) if (math.isfinite(u_img) and math.isfinite(v_img)) else None
 
-    alpha = math.atan2(xc, yc)              
+    alpha = math.atan2(xc, yc)
     rho   = math.hypot(xc, yc)
-    beta  = math.atan2(zc, rho)             
+    beta  = math.atan2(zc, rho)
     m_alpha = math.radians(HFOV) * (float(soft_clip_px) / max(1.0, W))
     m_beta  = math.radians(VFOV) * (float(soft_clip_px) / max(1.0, H))
 
-    if str(proj).upper() == "EQUIRECT":
+    if str(proj).upper() in ("EQUIRECT", "EQUIRECTANGULAR"):
         if is360:
 
             u = (alpha + math.pi) / (2.0*math.pi) * W
@@ -202,7 +202,8 @@ def build_camera_context(cam_pt, cam_z, proj, width, height, yaw, pitch, roll, H
     r, u, f = _basis_from_yaw_pitch_roll(yaw, pitch, roll)
     return {
         'cx': cx, 'cy': cy, 'cam_z': float(cam_z),
-        'proj': str(proj).upper(), 'width': int(width), 'height': int(height),
+        'proj': 'EQUIRECT' if str(proj).upper() == 'EQUIRECTANGULAR' else str(proj).upper(),
+        'width': int(width), 'height': int(height),
         'yaw': float(yaw), 'pitch': float(pitch), 'roll': float(roll),
         'HFOV': float(HFOV), 'VFOV': float(VFOV), 'is360': bool(is360),
         'r': np.asarray(r, dtype=np.float64),

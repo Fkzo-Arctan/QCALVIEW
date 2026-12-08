@@ -456,12 +456,9 @@ def _panorama_beta_limits(ctx, pole_guard_px=2.0):
 
 
 def _normalized_dist_limit(dist_max):
-    """Return a plain finite positive Python float, or None.
 
-    Panorama refinement calls the scalar projector very frequently.  Normalising the
-    optional distance limit once avoids repeated coercions while deep inside adaptive
-    subdivision and keeps the hot path restricted to ordinary Python floats.
-    """
+
+
     if dist_max is None:
         return None
     try:
@@ -480,13 +477,13 @@ def _camera_angle_point(ctx, xyz, dist_max=None):
         if not all(math.isfinite(v) for v in (cx,cy,cz)):
             return None
         dx=x-cx; dy=y-cy; dz=z-cz
-        # Reject pathological coordinates before entering trigonometry.
+
         if max(abs(dx),abs(dy),abs(dz)) > 1.0e100:
             return None
         dlim = dist_max if type(dist_max) is float else _normalized_dist_limit(dist_max)
         if dlim is not None:
-            # Cheap axis rejection avoids the multiplication for obviously distant
-            # points and, importantly, does not repeatedly call float()/pow().
+
+
             if abs(dx) > dlim or abs(dy) > dlim:
                 return None
             if dx*dx + dy*dy > dlim*dlim:
@@ -662,20 +659,13 @@ def panorama_faces_from_world_mesh(ctx, world_xyz, triangle_indices, dist_max=No
     lower,upper=_panorama_beta_limits(ctx,pole_guard_px=pole_guard_px)
     W=float(wrap_width or 0.0); md=dict(metadata or {}); out=[]
     q=str(render_quality or 'high').lower()
-    # Filled polygon roofs need substantially more subdivision than terrain/raster
-    # source triangles.  In a panorama, a planar world-space triangle does not map
-    # to a planar screen-space triangle, especially close to the +/-180 degree seam.
-    # Keeping the historical shallow depth here made extruded polygon roofs take
-    # visible shortcuts while their wall outlines followed the correct curved path.
+
+
     _role=str(role or 'surface').lower()
     _polygon_surface=(_role in ('roof','polygon_surface','volume_roof'))
     if _polygon_surface:
-        # R4 deliberately increased roof tessellation to preserve curved panoramic
-        # outlines, but bypassing the shared frame budget could multiply every source
-        # triangle by up to 64.  With raster drape + several viewers this can create a
-        # very large Python/NumPy/Qt working set and QGIS/Windows may terminate natively
-        # before Python can raise MemoryError.  R5 keeps the improved roof path but
-        # bounds both recursion and per-source expansion.
+
+
         max_depth=3 if q=='low' else 4 if q=='normal' else 5
         max_extra_per_source=7 if q=='low' else 15 if q=='normal' else 31
     else:
@@ -702,19 +692,13 @@ def panorama_faces_from_world_mesh(ctx, world_xyz, triangle_indices, dist_max=No
             stack=[(seed,0,0)]
             while stack:
                 cur,depth,extras=stack.pop()
-                # Most QCALVIEW objects benefit from adaptive subdivision because panorama
-                # projections bend long 3D edges.  A continuous terrain texture is different:
-                # subdividing each source triangle independently creates non-conforming
-                # T-junctions along shared edges.  In cylindrical/equirectangular views those
-                # independently approximated curved edges no longer coincide exactly and thin
-                # transparent seams become visible.  Callers rendering a conforming mesh can
-                # therefore disable the per-triangle split and control tessellation at mesh level.
+
+
                 _needs_split=(bool(adaptive_split) and
                               _triangle_quick_needs_split(ctx,cur,quality=q,wrap_width=W))
                 if bool(adaptive_split) and _polygon_surface and not _needs_split:
-                    # Screen-space midpoint curvature catches the common case where a
-                    # long polygon edge looks almost harmless by chord length but bends
-                    # strongly after equirectangular/cylindrical projection.
+
+
                     _roof_tol=3.0 if q=='low' else 1.5 if q=='normal' else 0.9
                     try:
                         for _ea,_eb in ((0,1),(1,2),(2,0)):
@@ -731,9 +715,8 @@ def panorama_faces_from_world_mesh(ctx, world_xyz, triangle_indices, dist_max=No
                     if isinstance(extra_face_budget,dict):
                         try: budget_ok=int(extra_face_budget.get('remaining',0))>0
                         except Exception: budget_ok=False
-                    # The shared frame budget is a hard safety limit in previews.
-                    # Once exhausted we still render the current triangle, but stop
-                    # subdividing it.  This preserves topology without unbounded growth.
+
+
                     if budget_ok:
                         two=_split_triangle_longest_world(ctx,cur,dist_max=dist_limit)
                         if two is not None:
@@ -752,18 +735,13 @@ def panorama_faces_from_world_mesh(ctx, world_xyz, triangle_indices, dist_max=No
     return out
 
 
-
 def panorama_wall_faces_from_world_paths(ctx, base_xyz, top_xyz, dist_max=None, *,
                                          wrap_width=None, closed=False, role='wall', metadata=None,
                                          render_quality='high', extra_face_budget=None,
                                          pole_guard_px=2.0):
-    """Project an extruded polyline/polygon wall as a coherent panorama strip.
 
-    Base and top edges are refined together and every leaf quad is unwrapped on one
-    angular branch before triangulation.  The refinement budget is intentionally a
-    *hard* limit: seam correctness comes from common-branch unwrapping, not from
-    unbounded recursive tessellation.
-    """
+
+
     try:
         base=np.asarray(base_xyz,dtype=np.float64)
         top=np.asarray(top_xyz,dtype=np.float64)
@@ -789,11 +767,8 @@ def panorama_wall_faces_from_world_paths(ctx, base_xyz, top_xyz, dist_max=None, 
         return []
 
     q=str(render_quality or 'high').lower()
-    # R6: horizontal subdivision only.  R3/R5 also tested the two vertical edges
-    # when deciding whether to split horizontally. A tall projected vertical edge
-    # is not shortened by bisecting the wall *along its path*, so it could keep the
-    # recursion "essential" all the way to max_depth for every source segment.
-    # That produced a large allocation spike with raster drape + Multi-View.
+
+
     tol=2.5 if q=='low' else 1.5 if q=='normal' else 0.9
     len_trigger=620.0 if q=='low' else 430.0 if q=='normal' else 300.0
     max_depth=4 if q=='low' else 5
@@ -815,7 +790,7 @@ def panorama_wall_faces_from_world_paths(ctx, base_xyz, top_xyz, dist_max=None, 
         return dx*dx+dy*dy <= dist_limit*dist_limit
 
     def _segment_intersects_radius(a,b):
-        """Whether XY segment can enter the max-distance circle."""
+
         if dist_limit is None:
             return True
         ax=float(a[0])-_cx; ay=float(a[1])-_cy
@@ -846,9 +821,8 @@ def panorama_wall_faces_from_world_paths(ctx, base_xyz, top_xyz, dist_max=None, 
         return length,err
 
     def _split_needed(b0,b1,t0,t1):
-        # Distance clipping is the only case where one endpoint can be rejected by
-        # _camera_angle_point while part of the segment is still visible. Refine that
-        # boundary, but do not recursively split segments wholly outside the radius.
+
+
         in0=_inside_radius(b0); in1=_inside_radius(b1)
         if dist_limit is not None:
             if (not in0) and (not in1):
@@ -863,8 +837,8 @@ def panorama_wall_faces_from_world_paths(ctx, base_xyz, top_xyz, dist_max=None, 
         qt0=_camera_angle_point(ctx,t0,dist_max=dist_limit)
         qt1=_camera_angle_point(ctx,t1,dist_max=dist_limit)
         if any(v is None for v in (qb0,qb1,qt0,qt1)):
-            # Invalid geometry/pole condition: refinement cannot make a corrupt
-            # endpoint valid. Let the leaf emitter discard it instead of exploding.
+
+
             return False,False
 
         max_len=0.0; max_err=0.0
@@ -874,9 +848,7 @@ def panorama_wall_faces_from_world_paths(ctx, base_xyz, top_xyz, dist_max=None, 
                 return False,False
             max_len=max(max_len,float(L)); max_err=max(max_err,float(E))
 
-        # Only the pathwise angular span matters for a horizontal split. Vertical
-        # alpha differences are deliberately excluded because this split cannot
-        # reduce them.
+
         ba0=float(qb0[0]); ba1=_unwrap_alpha_near(float(qb1[0]),ba0)
         ta0=float(qt0[0]); ta1=_unwrap_alpha_near(float(qt1[0]),ta0)
         span=max(abs(ba1-ba0),abs(ta1-ta0))
@@ -894,8 +866,7 @@ def panorama_wall_faces_from_world_paths(ctx, base_xyz, top_xyz, dist_max=None, 
         if len(clipped)<3:
             return
 
-        # One branch for the whole clipped quad/polygon. Triangles are created only
-        # after this common unwrap, which is the actual +/-180 degree seam fix.
+
         al=[float(clipped[0]['alpha'])]
         for v in clipped[1:]:
             al.append(_unwrap_alpha_near(float(v['alpha']),al[-1]))
@@ -952,9 +923,8 @@ def panorama_wall_faces_from_world_paths(ctx, base_xyz, top_xyz, dist_max=None, 
                     budget_ok=int(extra_face_budget.get('remaining',0))>0
                 except Exception:
                     budget_ok=False
-            # R6 hard safety invariant: neither "essential" seam/path refinement nor
-            # any other reason may bypass the shared frame budget. Seam topology is
-            # already guaranteed by common-branch unwrapping in _emit_leaf().
+
+
             if (need and depth<max_depth and splits_used<max_splits_per_segment and budget_ok):
                 bm=tuple((cb0[c]+cb1[c])*0.5 for c in range(3))
                 tm=tuple((ct0[c]+ct1[c])*0.5 for c in range(3))

@@ -40,6 +40,7 @@ from ._schematic_symbols import (
     Polygon3D, Polyline3D, Billboard3D
 )
 from ._log import qcv_log
+from ._height_fields import resolve_height
 from ._panorama_primitives import (
     PanoramicPrimitive2D, PanoramicFace, is_panorama_context, project_panorama_primitive,
     unwrap_x_continuous, unwrap_closed_ring, iter_viewport_copies,
@@ -181,7 +182,6 @@ def _make_pov_curved_sampler(self, z_sampler, cam_pt, curvature_enabled=None, ea
     return _sample_single
 
 
-
 def _wrap180_deg(a_deg: float) -> float:
     return ((float(a_deg) + 180.0) % 360.0) - 180.0
 
@@ -215,10 +215,10 @@ def _az_to_x_proj(W: int, yaw_deg: float, az_deg: float,
 
 
     if pj == "equirect" and not full360:
-        ddeg = _wrap180_deg(float(az_deg) - float(yaw_deg))  
+        ddeg = _wrap180_deg(float(az_deg) - float(yaw_deg))
         if abs(ddeg) > 0.5 * float(hfov_deg):
-            return None  
-        scale = float(W) / float(hfov_deg)  
+            return None
+        scale = float(W) / float(hfov_deg)
         return int(round((W * 0.5) + scale * ddeg))
     hfov_rad = _math.radians(float(hfov_deg))
     theta_cyl = _math.radians(_wrap180_deg(float(yaw_deg) - float(az_deg)))
@@ -457,6 +457,11 @@ def _schedule_deferred_hq_render(self, scheduler):
 
 def _render_debounce_timeout(self):
 
+
+    if int(getattr(self, '_render_suspend_count', 0) or 0) > 0:
+        self._render_resume_requested = True
+        return
+
     try:
         if bool(getattr(self, '_render_edit_widgets', set())):
             self._render_edit_pending = True
@@ -504,6 +509,9 @@ def _render_debounce_delay_ms(self, sender=None):
 
 def render_preview(self):
 
+    if getattr(self, '_qcv_render_owner', None) == 'export':
+        self._render_resume_requested = True
+        return
     if bool(getattr(self, '_multiview_internal_render', False)):
         return
     if int(getattr(self, '_render_suspend_count', 0) or 0) > 0:
@@ -579,9 +587,9 @@ def _draw_fov_frame(self, p, W, H):
 def _draw_axes_debug(self, p, W, H):
     cx, cy = W//2, H//2
     L = max(30, min(W,H)//12)
-    p.setPen(QPen(QColor(220,60,60,200), 2)); p.drawLine(cx, cy, cx + L, cy)   
-    p.setPen(QPen(QColor(60,200,60,200), 2)); p.drawLine(cx, cy, cx, cy - L)   
-    p.setPen(QPen(QColor(60,120,240,200), 2, QC.Qt_PenStyle_DashLine)); p.drawLine(cx, cy, cx, cy + L)  
+    p.setPen(QPen(QColor(220,60,60,200), 2)); p.drawLine(cx, cy, cx + L, cy)
+    p.setPen(QPen(QColor(60,200,60,200), 2)); p.drawLine(cx, cy, cx, cy - L)
+    p.setPen(QPen(QColor(60,120,240,200), 2, QC.Qt_PenStyle_DashLine)); p.drawLine(cx, cy, cx, cy + L)
 
 def _draw_center_and_pdv_guides(self, painter, W: int, H: int,
                                 yaw_deg: float, hfov_deg: float,
@@ -598,8 +606,8 @@ def _draw_center_and_pdv_guides(self, painter, W: int, H: int,
             az_pdv_deg = float(self.d_yaw.value() + self.d_yaw_offset.value())
         except Exception:
             az_pdv_deg = None
-    center_w = int(getattr(self, "center_axis_px", 2))  
-    pdv_w    = int(getattr(self, "pdv_axis_px",    2))  
+    center_w = int(getattr(self, "center_axis_px", 2))
+    pdv_w    = int(getattr(self, "pdv_axis_px",    2))
 
     center_color = QColor(255,255,255,200)
     try:
@@ -651,6 +659,10 @@ def _active_panorama_guard(self):
     return state if isinstance(state, dict) and bool(state.get('safe_mode', False)) else {}
 
 def _render_preview_now(self):
+
+    if getattr(self, '_qcv_render_owner', None) is not None:
+        self._render_resume_requested = True
+        return
     if int(getattr(self, '_render_suspend_count', 0) or 0) > 0:
         self._render_resume_requested = True
         return
@@ -663,6 +675,7 @@ def _render_preview_now(self):
         self._render_pending_generation = max(int(getattr(self, '_render_pending_generation', 0)), requested_generation)
         return
     self._rendering_now = True
+    self._qcv_render_owner = "preview"
     self._render_active_generation = requested_generation
     try:
         render_quality = getattr(self, '_current_render_quality', 'high')
@@ -674,6 +687,7 @@ def _render_preview_now(self):
             scale = min(scale, 0.35)
         W = max(192 if render_quality == 'low' else 256, int(W_full * scale))
         H = max(128 if render_quality == 'low' else 256, int(H_full * scale))
+        background_multiview = bool(getattr(self, '_multiview_background_render', False))
         panorama_ui = _is_panorama_ui(self)
         self._memory_guard_in_preview = bool(panorama_ui)
         if panorama_ui:
@@ -692,7 +706,8 @@ def _render_preview_now(self):
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_render_ops.py:733")
             try:
-                self.preview.setPixmap(QPixmap())
+                if not background_multiview:
+                    self.preview.setPixmap(QPixmap())
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_render_ops.py:739")
         else:
@@ -724,13 +739,15 @@ def _render_preview_now(self):
             raise RuntimeError('View background unavailable')
         composed = QImage(base)
         qp = QPainter(composed)
-        qp.drawImage(0, 0, overlay)
         try:
-            self._draw_monoplot_overlay(qp, W, H, apply_display_shift=True)
-        except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_render_ops.py:preview_monoplot_overlay")
-        qp.end()
-        background_multiview = bool(getattr(self, '_multiview_background_render', False))
+            qp.drawImage(0, 0, overlay)
+            try:
+                self._draw_monoplot_overlay(qp, W, H, apply_display_shift=True)
+            except Exception as exc:
+                _qcv_suppress(exc, "core/_render_ops.py:preview_monoplot_overlay")
+        finally:
+            qp.end()
+        self.overlay_image = overlay
         if not background_multiview:
             self.last_preview = composed
             preview_transform = QC.Qt_TransformationMode_FastTransformation if render_quality == 'low' else QC.Qt_TransformationMode_SmoothTransformation
@@ -788,6 +805,7 @@ def _render_preview_now(self):
                         self.viewer.update_image(base_view)
 
             if ov_view is not None and not ov_view.isNull():
+                self.overlay_image = ov_view
                 self.viewer.update_overlay(ov_view)
             else:
                 self.viewer.clear_overlay()
@@ -799,6 +817,7 @@ def _render_preview_now(self):
             _qcv_suppress(_qcv_exc, 'core/_render_ops.py:multiview-frame')
 
     except Exception as e:
+        qcv_log(f"Preview renderer failed: {e}", "RENDER", "WARNING")
         err = QImage(820, 60, QC.QImage_Format_Format_ARGB32_Premultiplied)
         err.fill(QColor(0,0,0,0))
         p = QPainter(err); p.setPen(QPen(QColor(255,80,80,255))); p.setFont(QFont("Arial", 10))
@@ -813,6 +832,7 @@ def _render_preview_now(self):
             int(getattr(self, '_render_request_generation', 0))
         )
         self._rendering_now = False
+        self._qcv_render_owner = None
         self._render_pending_generation = 0
         if pending_generation > active_generation:
             try:
@@ -824,6 +844,30 @@ def _render_preview_now(self):
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_render_ops.py:866")
 
+def _warn_height_fallback(owner, layer, field, reason, fallback):
+    """Report faulty fields once per layer/field without blocking rendering."""
+    try:
+        issues = getattr(owner, '_height_fallback_reported', None)
+        if issues is None:
+            issues = set()
+            owner._height_fallback_reported = issues
+        key = (layer.id(), str(field), str(reason))
+        if key in issues:
+            return
+        issues.add(key)
+        if reason == 'missing':
+            detail = f"champ '{field}' introuvable"
+        else:
+            detail = f"valeur NULL, non numérique ou invalide dans '{field}'"
+        qcv_log(
+            f"Couche '{layer.name()}' : {detail}. "
+            f"Hauteur d'extrusion de repli : {float(fallback):g} m.",
+            '2.5D/HEIGHT', 'WARNING'
+        )
+    except (AttributeError, ValueError, RuntimeError, TypeError):
+        pass
+
+
 def _render_overlay(self, width, height):
     try:
         if hasattr(self, '_prune_missing_overlay_layers'):
@@ -833,6 +877,7 @@ def _render_overlay(self, width, height):
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_render_ops.py:876")
     _panorama_depth_error = None
+    _unified_depth_error = None
     overlay = QImage(width, height, QC.QImage_Format_Format_ARGB32_Premultiplied)
 
     try:
@@ -918,9 +963,11 @@ def _render_overlay(self, width, height):
         if self.cb_auto_hfov.isChecked() and auto_hfov_allowed and self.d_focal.value() > 0 and self.d_sensorw.value() > 0:
             hfov = hfov_from_focal_sensor(self.d_focal.value(), self.d_sensorw.value())
             self.d_hfov.blockSignals(True); self.d_hfov.setValue(hfov); self.d_hfov.blockSignals(False)
-            vfov = vfov_from_hfov_ratio(hfov, width, height)
+            vfov = vfov_from_hfov_ratio(hfov, self.spin_w.value(), self.spin_h.value())
             self.d_vfov.blockSignals(True); self.d_vfov.setValue(vfov); self.d_vfov.blockSignals(False)
         HFOV = self.d_hfov.value(); VFOV = self.d_vfov.value()
+        if proj_upper == 'PINHOLE':
+            HFOV, VFOV = min(175., HFOV), min(175., VFOV)
 
         self._last_overlay_w, self._last_overlay_h = int(width), int(height)
         panoramic_proj = proj_upper in ('EQUIRECT', 'EQUIRECTANGULAR', 'CYLINDRICAL')
@@ -961,33 +1008,68 @@ def _render_overlay(self, width, height):
             raster_drape_active = bool(self._raster_drape_enabled())
         except Exception:
             raster_drape_active = False
+        from ._qgis3d_bridge import read_layer_spec
+        def _needs_native_ground(sty):
+            if str(getattr(sty,'geometry_source','custom')) != 'qgis':
+                return False
+            try:
+                return read_layer_spec(sty.layer)['altitude_mode'] in ('relative_z','terrain')
+            except (RuntimeError, ValueError, AttributeError):
+                return True
+        _explicit_3d_needs_ground = any(
+            bool(getattr(sty, 'visible', True)) and
+            (_needs_native_ground(sty) or str(getattr(sty, 'altitude_mode', 'terrain')) == 'relative_z' or
+             (str(getattr(sty, 'altitude_mode', 'terrain')) != 'terrain' and
+              str(getattr(sty, 'extrusion_mode', 'up')) == 'to_ground'))
+            for sty in getattr(self, 'layer_styles', ())
+        )
         need_dem = (
             dem_group_ok and (
                 self.cb_use_dem_z.isChecked() or
                 relief_active or
-                raster_drape_active
+                raster_drape_active or
+                _explicit_3d_needs_ground
             )
         ) or (occ_group_ok and self.cb_occ_terrain.isChecked())
 
         if need_dem:
             dem_layer = self.cmb_dem.currentLayer()
             if isinstance(dem_layer, QgsRasterLayer) and dem_layer.isValid():
-                z_sampler, _ = self._make_z_sampler(dem_layer, cam_crs)
+                z_sampler, _ = self._make_z_sampler(dem_layer, cam_crs, interpolate=True)
+
+        occ_z_sampler = z_sampler
+        if bool(getattr(self, 'cb_occ_separate', None) and self.cb_occ_separate.isChecked()):
+            occ_layer = self.cmb_occ_dem.currentLayer() if hasattr(self, 'cmb_occ_dem') else None
+            if isinstance(occ_layer, QgsRasterLayer) and occ_layer.isValid():
+                occ_z_sampler, _ = self._make_z_sampler(occ_layer, cam_crs)
+            else:
+                occ_z_sampler = None
+                qcv_log('MNS masquant sélectionné mais raster absent/invalide : occultation désactivée pour cette vue.', '3D/OCC', 'WARNING')
         if z_sampler and self.cb_use_dem_z.isChecked():
             try: cam_ground_z = z_sampler(cam_pt)
             except Exception: cam_ground_z = 0.0
 
         cam_height = float(self.d_camheight.value())
         from ._vertical_reference import camera_z
-        cam_z = camera_z(cam_ground_z, cam_height, bool(self.cb_alt_absolute.isChecked()))
+        cam_z = camera_z(cam_ground_z, cam_height, bool(getattr(self, 'cb_alt_absolute', None) and self.cb_alt_absolute.isChecked()))
         vector_z_sampler_raw = z_sampler if bool(getattr(self, "cb_use_dem_z", None) and self.cb_use_dem_z.isChecked()) else None
         vector_z_sampler = _make_pov_curved_sampler(self, vector_z_sampler_raw, cam_pt, k_refraction=0.0)
         self._draw_gcps_overlay(p, width, height)
-        need_horizon_for_anything = bool((relief_active or raster_drape_active) and z_sampler is not None and not cam_crs.isGeographic())
+        _scene_visibility_requested = bool(
+            (z_sampler is not None or occ_z_sampler is not None) and not cam_crs.isGeographic()
+            and (relief_active or raster_drape_active or self.cb_occ_terrain.isChecked())
+        )
+
+
+        need_horizon_for_anything = bool(
+            occ_z_sampler is not None and not cam_crs.isGeographic()
+            and not _scene_visibility_requested
+            and (relief_active or raster_drape_active or self.cb_occ_terrain.isChecked())
+        )
         if need_horizon_for_anything:
             curvature_enabled = bool(getattr(self, 'cb_curvature', None).isChecked()) if hasattr(self, 'cb_curvature') else True
             earth_radius_m = float(getattr(self, 'd_earth_radius_km', None).value() * 1000.0) if hasattr(self, 'd_earth_radius_km') else 6370000.0
-            _az_step_eff = float(self.d_az_step.value())
+            _az_step_eff = max(0.20, float(self.d_az_step.value()))
             _rad_step_eff = float(self.d_rad_step.value())
             if panoramic_proj:
                 try:
@@ -1004,12 +1086,14 @@ def _render_overlay(self, width, height):
                 round(float(maxdist or 2000.0), 3),
                 round(float(_az_step_eff), 4), round(float(_rad_step_eff), 4),
                 bool(curvature_enabled), round(float(earth_radius_m), 3),
+                _occlusion_raster_token_4040(self),
             )
             horizon_occ_key = (
                 round(float(cam_pt.x()), 3), round(float(cam_pt.y()), 3), round(float(cam_z), 3),
                 round(float(maxdist or 2000.0), 3),
                 round(float(_az_step_eff), 4), round(float(_rad_step_eff), 4),
                 bool(curvature_enabled), round(float(earth_radius_m), 3),
+                _occlusion_raster_token_4040(self),
             )
             existing = getattr(self, "_horizon", None) or {}
             if existing.get("view_key") != horizon_view_key or existing.get("occ_key") != horizon_occ_key:
@@ -1021,14 +1105,14 @@ def _render_overlay(self, width, height):
                     except Exception as _qcv_exc:
                         _qcv_suppress(_qcv_exc, "core/_render_ops.py:1083")
                 self._build_horizon_cache(
-                    z_sampler, cam_pt, cam_z, cam_crs,
+                    occ_z_sampler, cam_pt, cam_z, cam_crs,
                     proj, width, height, yaw_eff, pitch, roll, HFOV, VFOV, is360, maxdist,
                     float(_az_step_eff), float(_rad_step_eff)
                 )
         else:
             self._horizon = None
 
-        occ_relief = ((relief_active or raster_drape_active)
+        occ_relief = ((relief_active or raster_drape_active or self.cb_occ_terrain.isChecked())
                       and self._horizon is not None
                       and not (self.cb_debug_no_occ.isChecked()))
         eps = float(self.d_eps.value())
@@ -1038,6 +1122,22 @@ def _render_overlay(self, width, height):
         topo_draw_before_vectors = True
         panoramic_overlay_mode = str(proj).upper() in ('EQUIRECT', 'EQUIRECTANGULAR', 'CYLINDRICAL')
         _pano_zbuffer_enabled = bool(panoramic_overlay_mode)
+
+
+        _scene_unified = None
+        if _scene_visibility_requested:
+            try:
+                _scene_unified = _prepare_terrain_scene(
+                    self, cam_pt, cam_z, cam_crs, proj, width, height,
+                    yaw_eff, pitch, roll, HFOV, VFOV, is360, maxdist,
+                    z_sampler, occ_z_sampler, raster_drape_active, relief_mode,
+                    render_quality=render_quality,
+                )
+            except Exception as _depth_exc:
+                _unified_depth_error = _depth_exc
+                raise
+        if _scene_unified is not None:
+            occ_objects = False
         _pano_deferred_edges = []
         _pano_deferred_labels = []
         _pano_deferred_ground_surfaces = []
@@ -1053,7 +1153,7 @@ def _render_overlay(self, width, height):
             else:
                 self._draw_label(p, text, anchor_uv, sty_label)
 
-        def _queue_physical_edge(pen_obj, path_obj, wrap_w=0.0):
+        def _queue_physical_edge(pen_obj, path_obj, wrap_w=0.0, *, ground=False):
             if path_obj is None:
                 return False
             try:
@@ -1062,7 +1162,7 @@ def _render_overlay(self, width, height):
                 xyz = getattr(path_obj, 'world_xyz', None)
                 if uv is None or dep is None or len(uv) < 2 or len(dep) < 2:
                     return False
-                _pano_deferred_edges.append((QPen(pen_obj), uv, dep, xyz, float(wrap_w or 0.0)))
+                _pano_deferred_edges.append((QPen(pen_obj), uv, dep, True if ground else xyz, float(wrap_w or 0.0)))
                 return True
             except Exception:
                 return False
@@ -1092,6 +1192,8 @@ def _render_overlay(self, width, height):
             if not dem_group_ok or not z_sampler:
                 return
             _tp = p
+            if _scene_unified is not None:
+                return
             if relief_mode == 'opaque' and self._horizon is not None:
                 self._draw_dem_opaque(_tp, cam_pt, cam_z, cam_crs, proj, width, height, yaw_eff, pitch, roll, HFOV, VFOV, is360, maxdist)
             elif relief_mode == 'wireframe':
@@ -1104,7 +1206,7 @@ def _render_overlay(self, width, height):
         if topo_draw_before_vectors and not _pano_zbuffer_enabled:
             _draw_topography_group()
 
-        if raster_drape_active and z_sampler is not None and not _pano_zbuffer_enabled:
+        if raster_drape_active and z_sampler is not None and not _pano_zbuffer_enabled and _scene_unified is None:
             try:
                 _draw_raster_drape_pinhole(
                     self, p, cam_pt, cam_z, cam_crs, proj, width, height,
@@ -1131,7 +1233,7 @@ def _render_overlay(self, width, height):
             r = math.hypot(dx, dy)
             az = self._azimuth_deg(dx, dy)
             el = self._elev_deg(z_tgt - cam_z, r)
-            if not occ_relief:
+            if not occ_relief or _scene_unified is not None:
                 vis = True
             elif panoramic_overlay_mode and self._horizon is not None:
                 vis = _terrain_point_visible_fast_40192(
@@ -1186,7 +1288,7 @@ def _render_overlay(self, width, height):
         _pano_ctx_common = (build_camera_context(cam_pt, cam_z, proj, width, height, yaw_eff, pitch, roll, HFOV, VFOV, is360)
                             if panoramic_overlay_mode else None)
         _pano_zfaces = []
-        if raster_drape_active and z_sampler is not None and panoramic_overlay_mode:
+        if raster_drape_active and z_sampler is not None and panoramic_overlay_mode and _scene_unified is None:
             try:
                 _pano_zfaces.extend(_build_raster_drape_faces(
                     self, cam_pt, cam_z, cam_crs, proj, width, height, yaw_eff, pitch, roll,
@@ -1218,7 +1320,8 @@ def _render_overlay(self, width, height):
                 p, cam_pt, cam_z, cam_crs, proj, width, height,
                 yaw_eff, pitch, roll, HFOV, VFOV, is360, maxdist,
                 vector_z_sampler, labels_hidden, height_field, h_default, transparent_objects,
-                terrain_horizon=(self._horizon if occ_relief else None), terrain_eps=eps
+                terrain_horizon=(self._horizon if occ_relief else None), terrain_eps=eps,
+                geometry_ground_sampler=z_sampler, scene_seed=_scene_unified
             )
         else:
             for sty in self.layer_styles:
@@ -1262,7 +1365,7 @@ def _render_overlay(self, width, height):
                 _features = list(_iter_candidate_features(
                     self, lyr, sty, cam_pt, cam_crs, effective_maxdist, yaw_eff, HFOV, proj, is360,
                     render_quality=render_quality, feedback=getattr(self, '_feature_feedback', None), need_attrs=True,
-                    simplify_geometry=decision.simplify_geometry, hard_limit=_hard_limit, width=width
+                    simplify_geometry=(decision.simplify_geometry and not _qgis_style_uses_absolute_geometry(sty)), hard_limit=_hard_limit, width=width
                 ))
                 try:
                     _features.sort(key=lambda ft: _geometry_depth_key(ft.geometry(), tr, cam_pt), reverse=True)
@@ -1272,20 +1375,20 @@ def _render_overlay(self, width, height):
                 for feat in _features:
                     geom = feat.geometry()
                     sty_eff = _feature_local_style(self, sty, feat)
+                    if sty_eff is None:
+                        continue
                     pen = _make_pen_for_style(sty_eff.color, getattr(sty_eff, 'width', 0.0), (width/4000.0 if width<4000 else width/6000.0), getattr(sty_eff, 'pen_style', QC.Qt_PenStyle_SolidLine), _style_opacity_factor(sty_eff), getattr(sty_eff, 'qgis_dash_pattern', None))
                     font = QFont("Arial", max(6, int(getattr(sty_eff, 'label_size', sty.label_size) * max(0.5, width/4000.0))))
                     p.setPen(pen)
                     p.setFont(font)
-                    draw_2p5d = bool(self.cb_draw_2p5d.isChecked()) and bool(getattr(sty_eff, 'enable_25d', True))
-                    sty_height_field = getattr(sty_eff, 'height_field_override', '') or height_field
-                    sty_h_default = getattr(sty_eff, 'default_height_override', None)
-                    if sty_h_default is None:
-                        sty_h_default = h_default
-                    h = None
-                    if sty_height_field and (sty_height_field in feat.fields().names()):
-                        try: h = float(feat[sty_height_field])
-                        except BaseException: h = None
-                    if h is None: h = sty_h_default
+                    _z_mode = str(getattr(sty_eff, 'altitude_mode', 'terrain') or 'terrain')
+                    draw_2p5d = (bool(self.cb_draw_2p5d.isChecked()) or _z_mode != 'terrain' or
+                                  (getattr(sty_eff,'geometry_source','custom') == 'qgis' and
+                                   getattr(sty_eff,'extrusion_mode','none') != 'none')) and bool(getattr(sty_eff,'enable_25d', True))
+                    h, _height_status, _height_attr = resolve_height(
+                        feat, sty_eff, height_field, h_default)
+                    if _height_status in ('missing', 'invalid'):
+                        _warn_height_fallback(self, lyr, _height_attr, _height_status, h)
                     current_h = h
 
                     anchor_uv_global, text_global = self._label_anchor_uv(sty_eff, feat, geom, proj, width, height,
@@ -1322,10 +1425,8 @@ def _render_overlay(self, width, height):
                                     feat,_schematic_parts,gtype,sty_eff,vector_z_sampler,h,_plugin_dir,camera_xy,
                                     runtime_overrides=_runtime_overrides
                                 )
-                                # Kilometre-scale vegetation masses do not
-                                # triangulate one huge canopy polygon.  Keep their vertical
-                                # boundary primitives, but render the canopy itself as a
-                                # screen-space mask on a DEM+height surface.
+
+
                                 if (_definition is not None and
                                         gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry and
                                         vector_z_sampler is not None and _primitives):
@@ -1394,22 +1495,41 @@ def _render_overlay(self, width, height):
 
                     if gtype == QC.QgsWkbTypes_GeometryType_PointGeometry:
                         pts = geom.asMultiPoint() if geom.isMultipart() else [geom.asPoint()]
-                        for pt in pts:
+                        _z_values_pts = None
+                        if _z_mode != 'terrain':
+                            _xy_z, _native_z_pts = _feature_native_parts_camera_4040(geom,gtype,tr)
+                            if _xy_z:
+                                _z_values_pts = _native_z_pts[0]
+                        for _pt_idx, pt in enumerate(pts):
                             pt_cam = tr.transform(pt) if tr else pt
                             ground_z = vector_z_sampler(pt_cam) if vector_z_sampler else 0.0
+                            z_base_point, z_top_point = None, None
+                            if _z_mode != 'terrain':
+                                from ._geometry3d import feature_z_values
+                                _part = (np.array([_z_values_pts[_pt_idx]]) if _z_values_pts is not None and _pt_idx < len(_z_values_pts) else None)
+                                try:
+                                    _gz, _tz = _feature_3d_profiles(
+                                        self, np.array([[float(pt_cam.x()),float(pt_cam.y())]], dtype=np.float64),
+                                        (vector_z_sampler or z_sampler) if _z_mode == 'terrain' else z_sampler, sty_eff, feat, _part, h,
+                                        enable_extrusion=draw_2p5d, kind='point')
+                                    ground_z = float(_gz[0]); z_base_point = ground_z
+                                    z_top_point = float(_tz[0]) if _tz is not None else None
+                                except ValueError as exc:
+                                    qcv_log(f'{lyr.name()} | FID {feat.id()} : Z manquant : {exc}','3D/Z','WARNING')
+                                    continue
                             vis_base, azb, elb = point_visibility(pt_cam, ground_z)
                             base_uv = self._finite_uv(project_point(cam_pt, cam_z, pt, tr, proj, width, height, yaw_eff, pitch, roll, HFOV, VFOV, is360,
-                                                                    dist_max=effective_maxdist, z_tgt=None, z_sampler=vector_z_sampler))
+                                                                    dist_max=effective_maxdist, z_tgt=(ground_z if _z_mode != 'terrain' else None), z_sampler=(None if _z_mode != 'terrain' else vector_z_sampler)))
                             top_uv = None; vis_top = False; elt = None
-                            if draw_2p5d and h > 0:
-                                zt = ground_z + h
+                            if (draw_2p5d and h > 0 and _z_mode == 'terrain') or z_top_point is not None:
+                                zt = (z_top_point if z_top_point is not None else ground_z + h)
                                 vis_top, azt, elt = point_visibility(pt_cam, zt)
                                 top_uv = self._finite_uv(project_point(cam_pt, cam_z, pt, tr, proj, width, height, yaw_eff, pitch, roll, HFOV, VFOV, is360,
                                                                        dist_max=effective_maxdist, z_tgt=zt, z_sampler=None))
                             if _pano_zbuffer_enabled:
-                                if draw_2p5d and h > 0:
+                                if top_uv is not None:
                                     xyz = np.asarray(((pt_cam.x(), pt_cam.y(), ground_z),
-                                                      (pt_cam.x(), pt_cam.y(), ground_z + h)))
+                                                      (pt_cam.x(), pt_cam.y(), zt)))
                                     path = project_panorama_path_safe(
                                         _pano_ctx_common, xyz, effective_maxdist,
                                         render_quality=render_quality,
@@ -1442,11 +1562,18 @@ def _render_overlay(self, width, height):
                                         if txt and anchor: _emit_feature_label(txt, anchor, sty_eff)
 
                     elif gtype == QC.QgsWkbTypes_GeometryType_LineGeometry:
-                        _cached_parts=list(_panorama_feature_parts_cached(
+                        _z_native_parts = []
+                        if _z_mode != 'terrain':
+                            _line_arrays, _z_native_parts = _feature_native_parts_camera_4040(geom,gtype,tr)
+                            _cached_parts=[]
+                        else:
+                            _cached_parts=list(_panorama_feature_parts_cached(
                             self,lyr,feat,gtype,tr,fast_preview=(render_quality=='low' or bool(self.cb_lowlat.isChecked())),
                             simplify_geometry=decision.simplify_geometry
-                        )) if panoramic_overlay_mode else []
-                        if _cached_parts:
+                            )) if panoramic_overlay_mode else []
+                        if _z_mode != 'terrain':
+                            pass
+                        elif _cached_parts:
                             _line_arrays=_cached_parts
                         else:
                             _line_arrays=[]
@@ -1460,16 +1587,30 @@ def _render_overlay(self, width, height):
                                     pts_cam.append(tr.transform(pxy) if tr else pxy)
                                 if len(pts_cam)>=2: _line_arrays.append(_transform_points_array(pts_cam,None))
 
-                        for arr_line in _line_arrays:
+                        for _part_idx, arr_line in enumerate(_line_arrays):
                             try: arr_line=np.asarray(arr_line,dtype=np.float64)
                             except Exception as _qcv_exc: _qcv_suppress(_qcv_exc, "core/_render_ops.py:1505"); continue
                             if arr_line.ndim!=2 or arr_line.shape[0]<2 or arr_line.shape[1]!=2: continue
-                            base_z_line,_base_z_mean,_raw_ground_z=_effective_base_z_array(
-                                self,arr_line,vector_z_sampler,geometry_kind='line',force_horizontal=False
-                            )
+                            if _z_mode != 'terrain' or getattr(sty_eff, 'geometry_source', '') == 'qgis':
+                                from ._geometry3d import feature_z_values
+                                try:
+                                    base_z_line, top_z_line = _feature_3d_profiles(
+                                        self, arr_line, (vector_z_sampler or z_sampler) if _z_mode == 'terrain' else z_sampler, sty_eff, feat,
+                                        feature_z_values(_z_native_parts, _part_idx), h,
+                                        enable_extrusion=draw_2p5d, kind='line')
+                                except ValueError as exc:
+                                    qcv_log(f'{lyr.name()} | FID {feat.id()} : Z invalide : {exc}','3D/Z','WARNING')
+                                    continue
+                            else:
+                                base_z_line,_base_z_mean,_raw_ground_z=_effective_base_z_array(
+                                    self,arr_line,vector_z_sampler,geometry_kind='line',force_horizontal=False)
+                                from ._geometry3d import altitude_profiles
+                                base_z_line, top_z_line = altitude_profiles(
+                                    base_z_line, extrusion_mode=sty_eff.extrusion_mode,
+                                    height=h, extrude=draw_2p5d)
                             ctx_line=_pano_ctx_common
                             xyz_base=np.column_stack([arr_line,base_z_line])
-                            xyz_top=(np.column_stack([arr_line,base_z_line+float(h)]) if (draw_2p5d and h>0) else None)
+                            xyz_top=(np.column_stack([arr_line,top_z_line]) if top_z_line is not None else None)
                             wrap_width=float(width) if bool(is360) else 0.0
 
                             base_path=project_panorama_path_safe(
@@ -1506,7 +1647,7 @@ def _render_overlay(self, width, height):
                             _line_has_depth_surface = bool(_pano_zbuffer_enabled)
                             if transparent_objects or top_path is None:
                                 if _line_has_depth_surface:
-                                    _queue_physical_edge(pen, base_path, wrap_width)
+                                    _queue_physical_edge(pen, base_path, wrap_width, ground=(_z_mode == 'terrain' and vector_z_sampler is not None))
                                 else:
                                     p.setPen(pen); _draw_uv_segments(self,p,base_path.uv)
                             if top_path is not None:
@@ -1529,12 +1670,18 @@ def _render_overlay(self, width, height):
                                 _emit_feature_label(text_global,anchor_uv_global,sty_eff)
 
                     elif gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry:
-
-                        _cached_parts=list(_panorama_feature_parts_cached(
+                        _z_native_parts = []
+                        if _z_mode != 'terrain':
+                            _poly_arrays, _z_native_parts = _feature_native_parts_camera_4040(geom,gtype,tr)
+                            _cached_parts=[]
+                        else:
+                            _cached_parts=list(_panorama_feature_parts_cached(
                             self,lyr,feat,gtype,tr,fast_preview=(render_quality=='low' or bool(self.cb_lowlat.isChecked())),
                             simplify_geometry=decision.simplify_geometry
-                        )) if panoramic_overlay_mode else []
-                        if _cached_parts:
+                            )) if panoramic_overlay_mode else []
+                        if _z_mode != 'terrain':
+                            pass
+                        elif _cached_parts:
                             _poly_arrays = _cached_parts
                         else:
                             _poly_arrays = []
@@ -1557,23 +1704,48 @@ def _render_overlay(self, width, height):
                             if arr_src.ndim!=2 or arr_src.shape[0]<3 or arr_src.shape[1]!=2:
                                 continue
 
-                            pano_is_volume = bool(draw_2p5d and h > 0)
-                            base_z_src, base_z_mean, raw_ground_z_arr = _effective_base_z_array(
-                                self, arr_src, vector_z_sampler, geometry_kind='polygon',
-                                force_horizontal=pano_is_volume
-                            )
+                            if _z_mode != 'terrain' or getattr(sty_eff, 'geometry_source', '') == 'qgis':
+                                from ._geometry3d import feature_z_values
+                                try:
+                                    base_z_src, top_z_src = _feature_3d_profiles(
+                                        self, arr_src, (vector_z_sampler or z_sampler) if _z_mode == 'terrain' else z_sampler, sty_eff, feat,
+                                        feature_z_values(_z_native_parts,_part_idx), h,
+                                        enable_extrusion=draw_2p5d, kind='polygon')
+                                except ValueError as exc:
+                                    qcv_log(f'{lyr.name()} | FID {feat.id()} : Z invalide : {exc}','3D/Z','WARNING')
+                                    continue
+                                pano_is_volume = top_z_src is not None
+                            else:
+                                pano_is_volume = bool(draw_2p5d and h != 0 and sty_eff.extrusion_mode != 'none')
+                                base_z_src, base_z_mean, raw_ground_z_arr = _effective_base_z_array(
+                                    self, arr_src, vector_z_sampler, geometry_kind='polygon',
+                                    force_horizontal=pano_is_volume)
+                                from ._geometry3d import altitude_profiles
+                                base_z_src, top_z_src = altitude_profiles(
+                                    base_z_src, extrusion_mode=sty_eff.extrusion_mode,
+                                    height=h, extrude=draw_2p5d)
                             arr_ring, base_z_ring = _clean_world_polygon_ring(arr_src, base_z_src)
                             if arr_ring.shape[0] < 3:
                                 continue
                             pts_cam_ring = [QgsPointXY(float(x), float(y)) for x, y in arr_ring]
                             ctx_poly = _pano_ctx_common
                             xyz_base = np.column_stack([arr_ring, base_z_ring])
-                            xyz_top = (np.column_stack([arr_ring, base_z_ring + float(h)]) if pano_is_volume else None)
+                            xyz_top = None
+                            if top_z_src is not None:
+                                _ring_top_xy, top_z_ring = _clean_world_polygon_ring(arr_src, top_z_src)
+                                if _ring_top_xy.shape != arr_ring.shape or not np.allclose(_ring_top_xy,arr_ring,atol=1e-8):
+                                    qcv_log(f'{lyr.name()} | FID {feat.id()} : sommets toiture/base incompatibles','3D/Z','WARNING')
+                                    continue
+                                xyz_top = np.column_stack([arr_ring, top_z_ring])
                             wrap_width = float(width) if bool(is360) else None
                             _defer_ground = bool(
-                                _pano_zbuffer_enabled and xyz_top is None and vector_z_sampler is not None and
+                                _pano_zbuffer_enabled and _z_mode == 'terrain' and xyz_top is None and
                                 bool(getattr(sty_eff,'fill_polygons',True)) and
-                                _is_large_ground_polygon_4208(arr_ring,(float(cam_pt.x()),float(cam_pt.y())),effective_maxdist)
+                                ((_scene_unified is not None and
+                                  str(getattr(sty_eff,'geometry_source','custom')) != 'qgis')
+                                 or (vector_z_sampler is not None and
+                                     _is_large_ground_polygon_4208(arr_ring,
+                                         (float(cam_pt.x()),float(cam_pt.y())),effective_maxdist)))
                             )
                             surface_faces=[]; wall_faces=[]
                             _top_fill=_normalized_fill_spec_for_sty(sty_eff,transparent_objects=transparent_objects)
@@ -1623,8 +1795,6 @@ def _render_overlay(self, width, height):
                                 _draw_panorama_polygon_faces(self,p,sty_eff,surface_faces,wall_faces,transparent_objects=transparent_objects)
 
 
-
-
                             _outline_base=project_panorama_path_safe(
                                 ctx_poly,xyz_base,effective_maxdist,closed=True,render_quality=render_quality,
                                 wrap_width=(wrap_width or 0.0),max_points=(1200 if render_quality=='low' else 2400),
@@ -1638,7 +1808,7 @@ def _render_overlay(self, width, height):
                                     budget_state=_pano_frame_budget,pole_guard_px=2.5
                                 )
                             _poly_has_depth_surface = bool(_pano_zbuffer_enabled)
-                            if transparent_objects or _outline_top is None:
+                            if _outline_base is not None:
                                 if _poly_has_depth_surface:
                                     _queue_physical_edge(pen, _outline_base, (wrap_width or 0.0))
                                 else:
@@ -1661,26 +1831,22 @@ def _render_overlay(self, width, height):
                                         else:
                                             p.setPen(pen); _draw_uv_segments(self,p,_ve.uv)
                                         if occ_objects and not _pano_zbuffer_enabled:
-                                            zt=float(base_z_ring[i])+float(h); vis,az,el=point_visibility(pts_cam_ring[i],zt)
+                                            zt=float(xyz_top[i,2]); vis,az,el=point_visibility(pts_cam_ring[i],zt)
                                             if vis or not occ_relief: self._update_horizon_by_segment(az,az,el)
                                     except Exception as _qcv_exc:
                                         _qcv_suppress(_qcv_exc, "core/_render_ops.py:1702")
                             if (not layer_labels_hidden) and sty.show_labels and (anchor_uv_global is not None) and text_global:
                                 _emit_feature_label(text_global,anchor_uv_global,sty_eff)
 
-        if _pano_zbuffer_enabled and (_pano_zfaces or _pano_deferred_edges or _pano_deferred_ground_surfaces):
+        if _pano_zbuffer_enabled and (_pano_zfaces or _pano_deferred_edges or _pano_deferred_ground_surfaces or _scene_unified is not None):
             try:
                 _has_tex=any((f.get('fill_spec') or {}).get('texture_img') is not None for f in _pano_zfaces)
                 _has_raster_drape=any(bool((f.get('fill_spec') or {}).get('raster_drape_texture',False)) for f in _pano_zfaces)
-                _zscale=_panorama_zbuffer_scale_for_preview_419(
-                    self,width,height,has_texture=_has_tex,has_raster_drape=_has_raster_drape
-                )
+                _zscale=(float(_scene_unified['scale']) if _scene_unified is not None
+                         else _panorama_zbuffer_scale_for_preview_419(
+                             self,width,height,has_texture=_has_tex,has_raster_drape=_has_raster_drape))
 
-                # Terrain, deferred large ground polygons and ordinary objects are
-                # composed as three explicit stages.  Large polygons are not
-                # triangulated across their kilometre-scale interior; instead a
-                # DEM(+height) surface supplies depth and world XY is tested against
-                # the source polygon in screen space.
+
                 _terrain_faces=[]
                 _object_faces=[]
                 for _zf in _pano_zfaces:
@@ -1691,7 +1857,9 @@ def _render_overlay(self, width, height):
 
                 if _terrain_faces:
                     _rgba,_depth,_zscale=_compose_panorama_faces_zbuffer_40191(
-                        width,height,_terrain_faces,scale=_zscale,owner=None
+                        width,height,_terrain_faces,scale=_zscale,owner=None,
+                        rgba_seed=(_scene_unified['rgba'] if _scene_unified is not None else None),
+                        depth_seed=(_scene_unified['depth'] if _scene_unified is not None else None),
                     )
                     try:
                         _dfs=(_terrain_faces[0].get('fill_spec') or {}) if _terrain_faces else {}
@@ -1710,8 +1878,12 @@ def _render_overlay(self, width, height):
                 else:
                     _sw=max(1,int(round(float(width)*float(_zscale))))
                     _sh=max(1,int(round(float(height)*float(_zscale))))
-                    _rgba=np.zeros((_sh,_sw,4),dtype=np.uint8)
-                    _depth=np.full((_sh,_sw),np.inf,dtype=np.float32)
+                    if _scene_unified is not None:
+                        _rgba=_scene_unified['rgba']
+                        _depth=_scene_unified['depth']
+                    else:
+                        _rgba=np.zeros((_sh,_sw,4),dtype=np.uint8)
+                        _depth=np.full((_sh,_sw),np.inf,dtype=np.float32)
 
                 _deferred_preserve=None
                 if _pano_deferred_ground_surfaces:
@@ -1719,10 +1891,15 @@ def _render_overlay(self, width, height):
                     for _desc in _pano_deferred_ground_surfaces:
                         try: _dmax=float(_desc.get('maxdist',maxdist) or maxdist)
                         except Exception: _dmax=float(maxdist)
-                        _pm=_apply_deferred_panorama_polygon_surface_4208(
-                            self,_rgba,_depth,_zscale,_pano_ctx_common,_desc,cam_pt,
-                            _dmax,yaw_eff,HFOV,is360,z_sampler,render_quality,_surface_cache
-                        )
+                        if (_scene_unified is not None and
+                                abs(float(_desc.get('height_offset',0.0) or 0.0)) <= 1e-8):
+                            _pm=_paint_ground_polygon_on_scene(
+                                _rgba,_depth,_scene_unified,_desc)
+                        else:
+                            _pm=_apply_deferred_panorama_polygon_surface_4208(
+                                self,_rgba,_depth,_zscale,_pano_ctx_common,_desc,cam_pt,
+                                _dmax,yaw_eff,HFOV,is360,z_sampler,render_quality,_surface_cache
+                            )
                         if isinstance(_pm,np.ndarray):
                             if _deferred_preserve is None:
                                 _deferred_preserve=_pm.copy()
@@ -1733,7 +1910,7 @@ def _render_overlay(self, width, height):
                 if _object_faces:
                     _rgba,_depth,_zscale=_compose_panorama_faces_zbuffer_40191(
                         width,height,_object_faces,scale=_zscale,owner=self,
-                        rgba_seed=_rgba,depth_seed=_depth
+                        rgba_seed=_rgba, depth_seed=_depth, panorama_ctx=_pano_ctx_common
                     )
                 elif not _terrain_faces:
                     try:
@@ -1747,11 +1924,9 @@ def _render_overlay(self, width, height):
 
                 _compose_panorama_strokes_zbuffer(
                     _rgba, _depth, _zscale, _pano_deferred_edges)
-                # The raster-drape terrain depth is already authoritative.  Without
-                # raster drape we still use the historical horizon mask for ordinary
-                # objects, but pixels produced by the new deferred polygon surface are
-                # protected from the second, differently sampled terrain test.
-                if (not _terrain_faces) and occ_relief and self._horizon is not None:
+
+
+                if (not _terrain_faces) and _scene_unified is None and occ_relief and self._horizon is not None:
                     _rgba=_mask_panorama_zbuffer_by_horizon(
                         _rgba,_depth,_zscale,_pano_ctx_common,self._horizon,eps,
                         preserve_mask=_deferred_preserve
@@ -1774,7 +1949,7 @@ def _render_overlay(self, width, height):
                 except Exception as _qcv_exc: _qcv_suppress(_qcv_exc, "core/_render_ops.py:1741")
                 _rgba=None; _zimg=None; _deferred_preserve=None
             except Exception as _exc:
-                try: qcv_log(f"PANORAMA z-buffer 40.21 : {_exc}",'PANORAMA/ZBUFFER','WARNING')
+                try: qcv_log(f"PANORAMA z-buffer : {_exc}",'PANORAMA/ZBUFFER','WARNING')
                 except Exception as _qcv_exc: _qcv_suppress(_qcv_exc, "core/_render_ops.py:1745")
 
                 _panorama_depth_error = _exc
@@ -1916,12 +2091,13 @@ def _render_overlay(self, width, height):
             _qcv_suppress(_qcv_exc, "core/_render_ops.py:1891")
 
     p.end()
+    if _unified_depth_error is not None:
+        raise RuntimeError('QCALVIEW: depth scene failed, overlay cancelled') from _unified_depth_error
     if _panorama_depth_error is not None:
 
         raise RuntimeError("PANORAMA depth composition failed; render cancelled") from _panorama_depth_error
     overlay = _shift_overlay_image(self, overlay)
     self.overlay_image = overlay
-
 
 
     if getattr(self, "viewer", None) and not bool(getattr(self, '_suppress_overlay_viewer_sync', False)):
@@ -1956,7 +2132,7 @@ def _overlay_params_key(self, width: int, height: int):
         round(self.d_hfov.value(), 6), round(self.d_vfov.value(), 6),
         round(yaw_eff, 6), round(self.d_pitch.value(), 6), round(self.d_roll.value(), 6),
         round(float(self.d_camheight.value()), 3),
-        bool(self.cb_alt_absolute.isChecked()),
+        bool(getattr(self, "cb_alt_absolute", None) and self.cb_alt_absolute.isChecked()),
 
         self.cmb_proj.currentText(), bool(self._is360_mode()) if hasattr(self, '_is360_mode') else bool(self.cb_360.isChecked()),
         round(max(0.0, self.d_maxdist.value()), 3),
@@ -1980,7 +2156,6 @@ def _overlay_params_key(self, width: int, height: int):
         int(self.spin_dem_width.value()) if hasattr(self, 'spin_dem_width') else 1,
         int(self.spin_dem_alpha.value()) if hasattr(self, 'spin_dem_alpha') else 255,
         bool(self.cb_wire_dashed.isChecked()) if hasattr(self, 'cb_wire_dashed') else False,
-        int(self.combo_wire_mode.currentIndex()) if hasattr(self, 'combo_wire_mode') else 0,
         getattr(self, '_dem_color', QColor()).rgba() if hasattr(self, '_dem_color') else None,
         getattr(self, '_dem_color', QColor()).rgba() if hasattr(self, '_dem_color') else None,
         (self.cmb_dem.currentLayer().id() if getattr(self, 'cmb_dem', None) and self.cmb_dem.currentLayer() else None),
@@ -1992,7 +2167,11 @@ def _overlay_params_key(self, width: int, height: int):
         round(float(self.d_rad_step.value()), 3) if hasattr(self, 'd_rad_step') else 50.0,
         round(float(self.d_eps.value()), 3) if hasattr(self, 'd_eps') else 0.2,
         bool(self.cb_occ_terrain.isChecked()),
-        True,  
+        bool(getattr(self,'cb_occ_separate',None) and self.cb_occ_separate.isChecked()),
+        str(self.cmb_occ_dem.currentLayer().id() if getattr(self,'cmb_occ_dem',None) and self.cmb_occ_dem.currentLayer() else ''),
+        round(float(self.d_occ_near_radius.value()), 1) if hasattr(self,'d_occ_near_radius') else 0.0,
+        round(float(self.d_occ_near_step.value()), 2) if hasattr(self,'d_occ_near_step') else 1.0,
+        True,
         bool(getattr(self, 'cb_transparent_objects', None) and self.cb_transparent_objects.isChecked()),
         bool(self.cb_lowlat.isChecked()),
         bool(self.cb_draw_2p5d.isChecked()),
@@ -2046,6 +2225,10 @@ def _overlay_params_key(self, width: int, height: int):
                 bool(getattr(sty, 'enable_25d', True)),
                 getattr(sty, 'height_field_override', ''),
                 getattr(sty, 'default_height_override', None),
+                str(getattr(sty, 'altitude_mode', 'terrain')),
+                str(getattr(sty, 'absolute_z_field', '')),
+                str(getattr(sty, 'extrusion_mode', 'up')),
+                str(getattr(sty, 'geometry_source', 'custom')),
                 bool(getattr(sty, 'fill_polygons', True)),
                 getattr(getattr(sty, 'fill_color', None), 'rgba', lambda: None)() if getattr(sty, 'fill_color', None) else None,
                 float(getattr(sty, 'opacity', 1.0) or 1.0),
@@ -2445,7 +2628,9 @@ def _get_layer_geometry_cache(self, layer, cam_crs, fast_preview=False, maxdist=
         layer.id(), cam_crs.authid(), bool(fast_preview), str(render_quality), bool(simplify_geometry),
         int(round(maxdist)), int(round(yaw_deg * 10.0)), int(round(hfov_deg * 10.0)),
         int(round(width_hint / 64.0)) * 64, str(projection or ''), bool(is360), layer_rev,
-        cam_key
+        cam_key,
+        str(getattr(sty, 'altitude_mode', 'terrain')) if sty is not None else 'terrain',
+        str(getattr(sty, 'geometry_source', 'custom')) if sty is not None else 'custom'
     )
     cached = self._geom_cache.get(key)
     if cached is not None:
@@ -2468,20 +2653,28 @@ def _get_layer_geometry_cache(self, layer, cam_crs, fast_preview=False, maxdist=
         simplify_geometry=simplify_geometry, hard_limit=hard_limit, width=width_hint
     ) if (cam_pt is not None and maxdist > 0.0) else layer.getFeatures()
 
+    from ._geometry3d import native_z_parts
+    from ._qgis3d_bridge import style_needs_z
+    _need_native_z = style_needs_z(sty)
     for feat in feature_iter:
         geom = feat.geometry()
         parts = []
+        source_parts = []
         if gtype == QC.QgsWkbTypes_GeometryType_PointGeometry:
             pts = geom.asMultiPoint() if geom.isMultipart() else [geom.asPoint()]
             arr = _transform_points_array(pts, tr)
             if arr.size:
                 parts.append(arr)
+                if _need_native_z:
+                    source_parts.append(_transform_points_array(pts, None))
         elif gtype == QC.QgsWkbTypes_GeometryType_LineGeometry:
             lines = geom.asMultiPolyline() if geom.isMultipart() else [geom.asPolyline()]
             for line in lines:
                 if not line:
                     continue
-                if simplify_geometry:
+                if sty is not None and (str(getattr(sty, 'altitude_mode', 'terrain')) != 'terrain' or _need_native_z):
+                    step_idx = 1
+                elif simplify_geometry:
                     step_idx = max(1, int(len(line) / (60 if fast_preview else 120)))
                 else:
                     step_idx = 1 if not fast_preview else max(1, int(len(line) / 120))
@@ -2489,13 +2682,17 @@ def _get_layer_geometry_cache(self, layer, cam_crs, fast_preview=False, maxdist=
                 arr = _transform_points_array(pts, tr)
                 if arr.shape[0] >= 1:
                     parts.append(arr)
+                    if _need_native_z:
+                        source_parts.append(_transform_points_array(pts, None))
         elif gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry:
             polys = geom.asMultiPolygon() if geom.isMultipart() else [geom.asPolygon()]
             for poly in polys:
                 if not poly or not poly[0]:
                     continue
                 ring = poly[0]
-                if simplify_geometry:
+                if sty is not None and (str(getattr(sty, 'altitude_mode', 'terrain')) != 'terrain' or _need_native_z):
+                    step_idx = 1
+                elif simplify_geometry:
                     step_idx = max(1, int(len(ring) / (60 if fast_preview else 120)))
                 else:
                     step_idx = 1 if not fast_preview else max(1, int(len(ring) / 120))
@@ -2503,8 +2700,16 @@ def _get_layer_geometry_cache(self, layer, cam_crs, fast_preview=False, maxdist=
                 arr = _transform_points_array(pts, tr)
                 if arr.shape[0] >= 1:
                     parts.append(arr)
+                    if _need_native_z:
+                        source_parts.append(_transform_points_array(pts, None))
         if parts:
-            features.append({'feat': QgsFeature(feat), 'geom': geom, 'parts': parts})
+
+
+            zparts = (native_z_parts(geom, source_parts,
+                                    point_group=(gtype == QC.QgsWkbTypes_GeometryType_PointGeometry))
+                      if _need_native_z else [])
+            features.append({'feat': QgsFeature(feat), 'geom': geom,
+                             'parts': parts, 'z_parts': zparts})
 
     cached = {'gtype': gtype, 'tr': tr, 'features': features}
     self._geom_cache[key] = cached
@@ -2581,7 +2786,6 @@ def _geometry_depth_key(geom, tr, cam_pt):
         if arr.shape[0] == 0:
             return (0.0, 0.0)
         cx, cy = float(cam_pt.x()), float(cam_pt.y())
-
 
 
         _min_d2 = math.inf; _sum_d2 = 0.0; _n_d2 = 0
@@ -3509,7 +3713,12 @@ def _normalized_fill_spec_for_sty(sty, transparent_objects=False):
         return cc
     target_alpha = 110 if transparent_objects else 255
     if kind == 'simple':
-        spec['color'] = _alpha_adj(spec.get('color', getattr(sty, 'fill_color', getattr(sty, 'color', QColor(0,255,0,180)))))
+        color = QColor(spec.get('color', getattr(sty, 'fill_color', getattr(sty, 'color', QColor(0,255,0,180)))))
+        spec['color'] = _alpha_adj(color)
+        layer = getattr(sty, 'layer', None)
+        if (0. < sty_opacity < 1. and not transparent_objects and color.alpha() == 255
+                and spec.get('texture_img') is None and layer is not None):
+            spec['opacity_layer'] = layer.id()
     elif kind == 'line_pattern':
         bg = _derive_pattern_bg(spec.get('bg_color', getattr(sty, 'fill_color', None)), spec.get('line_color', getattr(sty, 'color', None)))
         spec['bg_color'] = _alpha_adj(bg)
@@ -3528,9 +3737,53 @@ def _normalized_fill_spec_for_sty(sty, transparent_objects=False):
     return spec
 
 
+def _qgis_style_uses_absolute_geometry(sty):
+    from ._qgis3d_bridge import style_uses_absolute_geometry
+    return style_uses_absolute_geometry(sty)
+
+
+def _sample_centroid_ground(z_sampler, arr_xy):
+
+    a = np.asarray(arr_xy, dtype=np.float64)
+    if a.ndim != 2 or a.shape[0] == 0:
+        raise ValueError('Empty XY geometry')
+    if a.shape[0] >= 3:
+        xy = a[:,:2]
+        if np.allclose(xy[0],xy[-1]):
+            xy = xy[:-1]
+        xx, yy = xy[:,0],xy[:,1]
+        cross = xx*np.roll(yy,-1) - np.roll(xx,-1)*yy
+        area6 = 3.0*float(np.sum(cross))
+        if abs(area6)>1.e-8:
+            cx = float(np.sum((xx+np.roll(xx,-1))*cross)/area6)
+            cy = float(np.sum((yy+np.roll(yy,-1))*cross)/area6)
+        else:
+            cx,cy = float(np.mean(xx)),float(np.mean(yy))
+    else:
+        cx,cy = float(np.mean(a[:,0])),float(np.mean(a[:,1]))
+    z = _sample_z_array(z_sampler, np.asarray([[cx,cy]], dtype=np.float64))
+    return float(z[0])
+
+
 def _feature_local_style(self, base_sty, feat):
+    from ._qgis3d_bridge import apply_qgis_geometry_style
+    def _with_3d(sty):
+        try:
+            return apply_qgis_geometry_style(sty, feat)
+        except (ValueError, RuntimeError, AttributeError, TypeError) as exc:
+
+
+            from ._log import qcv_log
+            try:
+                qcv_log('QGIS 3D layer %s FID %s: %s' %
+                        (getattr(base_sty.layer, 'name', lambda: '?')(),
+                         getattr(feat, 'id', lambda: '?')(), exc), '3D/QGIS', 'WARNING')
+            except Exception:
+                pass
+            return None
+
     if base_sty is None or feat is None or (not bool(getattr(base_sty, 'use_qgis_style', True))):
-        return base_sty
+        return _with_3d(base_sty)
     try:
         cache = getattr(self, '_feature_style_cache', None)
         if cache is None:
@@ -3538,10 +3791,12 @@ def _feature_local_style(self, base_sty, feat):
             self._feature_style_cache = cache
         layer = getattr(base_sty, 'layer', None)
         layer_id = layer.id() if layer is not None else ''
-        key = (layer_id, int(feat.id()))
+        theme_name = str(getattr(base_sty, 'qgis_theme_name', '') or '')
+        theme_style_name = str(getattr(base_sty, 'qgis_theme_style_name', '') or '')
+        key = (layer_id, int(feat.id()), theme_name, theme_style_name)
         cached = cache.get(key)
         if cached is not None:
-            return cached
+            return _with_3d(cached)
         from ._utils_ops import _extract_qgis_layer_style, _temporarily_extract_style_from_named_qgis_style
         theme_style_name = str(getattr(base_sty, 'qgis_theme_style_name', '') or '')
         if theme_style_name:
@@ -3558,9 +3813,9 @@ def _feature_local_style(self, base_sty, feat):
         eff.fill_polygons = bool(qsty.get('fill_polygons', getattr(base_sty, 'fill_polygons', True)))
         eff.qgis_fill_style = qsty.get('fill_style', getattr(base_sty, 'qgis_fill_style', None))
         cache[key] = eff
-        return eff
+        return _with_3d(eff)
     except Exception:
-        return base_sty
+        return _with_3d(base_sty)
 
 
 def _qt_brush_from_fill_spec(fill_spec, poly=None):
@@ -3649,11 +3904,8 @@ def _sample_rgba_from_fill_spec(fill_spec, xs, ys, bbox, texture_uv=None):
             is_drape = bool((fill_spec or {}).get('raster_drape_texture', False))
             finite_uv = np.isfinite(uu) & np.isfinite(vv)
             if is_drape:
-                # Raster drape UVs can become extremely large close to the camera or
-                # behind clipped triangles.  Do not run these values through np.clip
-                # followed by an int64 conversion: on large QGIS 4 previews this has
-                # triggered native NumPy access violations.  Only valid [0,1] pixels
-                # are converted to texture indices; everything else stays transparent.
+
+
                 uv_inside = (finite_uv &
                              (uu >= 0.0) & (uu <= 1.0) &
                              (vv >= 0.0) & (vv <= 1.0))
@@ -3663,15 +3915,15 @@ def _sample_rgba_from_fill_spec(fill_spec, xs, ys, bbox, texture_uv=None):
                     vvals = np.asarray(vv[uv_inside], dtype=np.float32)
                     txv = np.floor(uvals * np.float32(max(0, tw - 1)) + np.float32(0.5)).astype(np.int32, copy=False)
                     tyv = np.floor(vvals * np.float32(max(0, th - 1)) + np.float32(0.5)).astype(np.int32, copy=False)
-                    # Values are mathematically within bounds, but guard round-off
-                    # without allocating another full tile-sized clipped array.
+
+
                     if txv.size:
                         txv[txv < 0] = 0; txv[txv >= tw] = max(0, tw - 1)
                         tyv[tyv < 0] = 0; tyv[tyv >= th] = max(0, th - 1)
                         sampled[uv_inside] = tex_rgba[tyv, txv]
             else:
-                # Generic mapped textures: sanitize non-finite values before index
-                # conversion and use int32 indices to halve temporary memory.
+
+
                 us = np.where(finite_uv, uu, 0.0).astype(np.float32, copy=False)
                 vs = np.where(finite_uv, vv, 0.0).astype(np.float32, copy=False)
                 us[us < 0.0] = 0.0; us[us > 1.0] = 1.0
@@ -3880,7 +4132,7 @@ def _triangulate_polygon_run(pts, dep, fill_spec, pattern_bbox=None):
             tris.append({'uv':tri,'depths':dtri,'fill_spec':dict(fill_spec),'pattern_bbox':pattern_bbox})
     return tris
 
-def _clip_triangle_to_viewport(pts, dep, sw, sh):
+def _clip_triangle_to_viewport(pts, dep, sw, sh, perspective=False):
 
     try:
         poly = [(float(pts[k][0]), float(pts[k][1]), float(dep[k])) for k in range(3)]
@@ -3888,6 +4140,10 @@ def _clip_triangle_to_viewport(pts, dep, sw, sh):
         return []
     if not all(all(math.isfinite(v) for v in p) for p in poly):
         return []
+    if perspective:
+        if any(v[2] <= 0 for v in poly):
+            return []
+        poly = [(x, y, 1.0 / z) for x, y, z in poly]
     xmin, ymin, xmax, ymax = -0.5, -0.5, float(sw) - 0.5, float(sh) - 0.5
     def clip(pin, axis, bound, greater):
         if not pin:
@@ -3915,30 +4171,53 @@ def _clip_triangle_to_viewport(pts, dep, sw, sh):
     poly = clip(poly, 1, ymax, False)
     if len(poly) < 3:
         return []
+    if perspective:
+        poly = [(x, y, 1.0 / z) for x, y, z in poly]
     out, b = [], poly[0]
     for k in range(1, len(poly) - 1):
         out.append((((b[0], b[1]), (poly[k][0], poly[k][1]), (poly[k+1][0], poly[k+1][1])),
                     (b[2], poly[k][2], poly[k+1][2])))
     return out
 
-def _merge_panorama_stroke_tile(rgba, depth, cols, xx, yy, p0, p1, d0, d1):
+def _blend_depth_fragments(rgba, mask, colors):
+    """Compose straight-alpha fragments over the colors already in the scene."""
+    if not np.any(mask):
+        return
+    fg = np.asarray(colors, dtype=np.uint8)
+    if fg.ndim != 1:
+        fg = fg[mask]
+    fg = fg.astype(np.float32)
+    bg = rgba[mask].astype(np.float32)
+    a = fg[..., 3:4] / 255
+    b = bg[:, 3:4] / 255 * (1 - a)
+    alpha = a + b
+    rgb = (fg[..., :3] * a + bg[:, :3] * b) / np.maximum(alpha, 1.e-8)
+    rgba[mask] = np.rint(np.concatenate((rgb, alpha * 255), axis=1)).astype(np.uint8)
 
+
+def _merge_panorama_stroke_tile(rgba, depth, cols, xx, yy, p0, p1, d0, d1,
+                                perspective=False, ground=False):
     vx = float(p1[0]) - float(p0[0]); vy = float(p1[1]) - float(p0[1])
     length2 = vx*vx + vy*vy
     t = np.clip(((xx-p0[0])*vx + (yy-p0[1])*vy) / max(length2, 1e-20), 0.0, 1.0)
-    z = (float(d0) + t*(float(d1)-float(d0))).astype(np.float32)
-    visible = (cols[:, :, 3] > 0) & np.isfinite(z) & (z > 0.0) & (z <= depth)
-    depth[visible] = z[visible]
-    rgba[visible] = cols[visible]
+    if perspective:
+        z = (1.0 / ((1.0 - t) / d0 + t / d1)).astype(np.float32)
+    else:
+        z = (float(d0) + t*(float(d1)-float(d0))).astype(np.float32)
+    eps = .15 if ground else np.maximum(.001, np.minimum(z, 10000.) * 1.e-6)
+    visible = (cols[:, :, 3] > 0) & np.isfinite(z) & (z > 0.0) & (z <= depth + eps)
+    _blend_depth_fragments(rgba, visible, cols)
+    opaque = visible & (cols[:, :, 3] == 255)
+    depth[opaque] = np.minimum(depth[opaque], z[opaque])
 
 
-def _compose_panorama_strokes_zbuffer(rgba, depth, scale, edges):
+def _compose_panorama_strokes_zbuffer(rgba, depth, scale, edges, *, perspective=False):
 
     sh, sw = depth.shape
     sc = max(1e-9, float(scale))
     tile = 160
-    for pen, uvs, depths, _xyz, wrap in edges:
-        if pen.color().alpha() <= 0:
+    for pen, uvs, depths, world, wrap in edges:
+        if pen.style() == QC.Qt_PenStyle_NoPen or pen.color().alpha() <= 0:
             continue
         radius = max(1.0, float(pen.widthF())*sc)*0.5 + 2.0
         for pts, dep in _iter_wrapped_runs_with_depth(
@@ -3984,18 +4263,16 @@ def _compose_panorama_strokes_zbuffer(rgba, depth, scale, edges):
                         xx=np.arange(x0,x1,dtype=np.float64)[None,:]+0.5
                         yy=np.arange(y0,y1,dtype=np.float64)[:,None]+0.5
                         _merge_panorama_stroke_tile(
-                            rgba[y0:y1,x0:x1],depth[y0:y1,x0:x1],cols,xx,yy,p0,p1,d0,d1)
+                            rgba[y0:y1,x0:x1],depth[y0:y1,x0:x1],cols, xx, yy, p0, p1, d0, d1, perspective, world is True)
 
 
 def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner=None,
-                                             rgba_seed=None, depth_seed=None):
+                                             rgba_seed=None, depth_seed=None, *, perspective=False, panorama_ctx=None):
 
     sw = max(1, int(round(float(width) * float(scale))))
     sh = max(1, int(round(float(height) * float(scale))))
-    # Allow a terrain pass to seed the scene depth independently from its
-    # texture colour.  The second (objects) pass then reuses these same arrays,
-    # so terrain occlusion is resolved by the z-buffer itself rather than by an
-    # additional horizon mask which could incorrectly erase terrain pixels.
+
+
     if (isinstance(depth_seed, np.ndarray) and depth_seed.shape == (sh, sw) and
             depth_seed.dtype == np.float32 and depth_seed.flags.writeable):
         depth = depth_seed
@@ -4007,6 +4284,11 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
     else:
         rgba = np.zeros((sh, sw, 4), dtype=np.uint8)
     sc = float(scale)
+    ray_context = None
+    if panorama_ctx is not None:
+        ray_context = dict(panorama_ctx, width=sw, height=sh)
+        ray_origin = np.array([ray_context['cx'], ray_context['cy'], ray_context['cam_z']])
+        from ._wireframe_screen import _pixel_world_directions
     tile_px = 160
     A = np.empty((tile_px, tile_px), dtype=np.float32)
     B = np.empty((tile_px, tile_px), dtype=np.float32)
@@ -4022,20 +4304,45 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
     xbase = np.arange(tile_px, dtype=np.float32) + np.float32(0.5)
     ybase = np.arange(tile_px, dtype=np.float32) + np.float32(0.5)
 
-    try:
-        work_faces = sorted(
-            list(faces or ()),
-            key=lambda f: min(float(v) for v in (f.get('depths', ()) or (math.inf,)))
-        )
-    except Exception:
-        work_faces = list(faces or ())
+    # Draw opaque fragments first. Then blend visible translucent fragments
+    # from back to front, without making them opaque to the layers behind.
+    opaque_faces = []
+    alpha_faces = []
+    for face in faces or ():
+        spec = face.get('fill_spec') or {}
+        color = spec.get('color')
+        alpha = color.alpha() if isinstance(color, QColor) else 255
+        variable = (str(spec.get('kind', 'simple')) != 'simple'
+                    or spec.get('texture_img') is not None)
+        if alpha == 255 and int(spec.get('target_alpha', 255)) == 255 or variable:
+            opaque_faces.append(face)
+        if not spec.get('terrain_depth_surface') and (alpha < 255 or variable
+                                                       or int(spec.get('target_alpha', 255)) < 255):
+            alpha_faces.append(face)
+
+    def depth_key(face):
+        values = face.get('depths', ())
+        return sum(values) / len(values) if len(values) else math.inf
+
+    opaque_faces.sort(key=depth_key)
+    alpha_faces.sort(key=lambda face: (-depth_key(face), tuple(map(tuple, face['uv'])),
+                                      tuple(face['depths']),
+                                      QColor((face.get('fill_spec') or {}).get('color', QColor())).rgba()))
+    # Layer opacity applies to its visible surface once. Resolve its front
+    # fragments first so back faces and overlapping facets cannot stack alpha.
+    opacity_faces = [face for face in alpha_faces if (face.get('fill_spec') or {}).get('opacity_layer')]
+    work_faces = ([(face, 'opaque') for face in opaque_faces]
+                  + [(face, 'opacity_depth') for face in opacity_faces]
+                  + [(face, 'alpha') for face in alpha_faces])
+    opacity_tiles = {}
 
     processed = 0
     skipped_depth_tiles = 0
     aborted_memory = False
     _MIB_local = 1024 * 1024
 
-    for face_index, face in enumerate(work_faces):
+    for face_index, (face, render_pass) in enumerate(work_faces):
+        alpha_pass = render_pass != 'opaque'
         if owner is not None and face_index and (face_index % 512) == 0:
             try:
                 snap = memory_snapshot()
@@ -4064,7 +4371,18 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
         if not all(math.isfinite(v) for v in vals):
             continue
 
+        plane = None
+        if ray_context is not None and face.get('world_xyz') is not None:
+            xyz = np.asarray(face['world_xyz'], dtype=np.float64) - ray_origin
+            if xyz.shape == (3, 3) and np.isfinite(xyz).all():
+                normal = np.cross(xyz[1] - xyz[0], xyz[2] - xyz[0])
+                norm = np.linalg.norm(normal)
+                if norm > 1.e-9:
+                    normal /= norm
+                    plane = normal, float(np.dot(normal, xyz[0]))
         fill_spec = face.get('fill_spec') or {'kind':'simple','color':QColor(255,0,255,255)}
+        opacity_layer = fill_spec.get('opacity_layer') if alpha_pass else None
+        layer_tiles = opacity_tiles.setdefault(opacity_layer, {}) if opacity_layer else None
         pb0 = face.get('pattern_bbox', None)
         if pb0 is not None:
             try: pb_scaled = tuple(float(v) * sc for v in pb0)
@@ -4096,9 +4414,8 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
 
 
         kind = str(fill_spec.get('kind', 'simple') or 'simple').lower()
-        # A terrain-depth face may intentionally have no texture or colour at all.
-        # It still has to rasterize into the depth buffer, so it must not take the
-        # fast-simple branch which rejects fully transparent colours before depth is written.
+
+
         terrain_depth_surface = bool(fill_spec.get('terrain_depth_surface', False))
         fast_simple = (kind == 'simple' and fill_spec.get('texture_img', None) is None
                        and not terrain_depth_surface)
@@ -4115,9 +4432,9 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
         ath = max(0,min(255,int(fill_spec.get('depth_alpha_threshold',1) or 1)))
         intrinsic = bool(fill_spec.get('depth_uses_intrinsic_alpha',False))
         target = max(0,min(255,int(fill_spec.get('target_alpha',255) or 0)))
-        # Terrain geometry writes depth independently from raster colour/NoData.
 
-        for tri_s, dep_s in _clip_triangle_to_viewport(pts_s, dep, sw, sh):
+
+        for tri_s, dep_s in _clip_triangle_to_viewport(pts_s, dep, sw, sh, perspective):
             xs3=(tri_s[0][0],tri_s[1][0],tri_s[2][0]); ys3=(tri_s[0][1],tri_s[1][1],tri_s[2][1])
             minx=max(0,int(math.floor(min(xs3)))); maxx=min(sw-1,int(math.ceil(max(xs3))))
             miny=max(0,int(math.floor(min(ys3)))); maxy=min(sh-1,int(math.ceil(max(ys3))))
@@ -4133,14 +4450,16 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
             pb=pb_scaled if pb_scaled is not None else (minx,maxx,miny,maxy)
             min_face_depth=np.float32(min(float(dep_s[0]),float(dep_s[1]),float(dep_s[2])))
 
-            for ty0 in range(miny,maxy+1,tile_px):
-                ty1=min(maxy,ty0+tile_px-1); ny=ty1-ty0+1
+            tile_top = miny // tile_px * tile_px if layer_tiles is not None else miny
+            tile_left = minx // tile_px * tile_px if layer_tiles is not None else minx
+            for tile_y in range(tile_top,maxy+1,tile_px):
+                ty0=max(miny,tile_y); ty1=min(maxy,tile_y+tile_px-1); ny=ty1-ty0+1
                 ys=(ybase[:ny] + np.float32(ty0))
-                for tx0 in range(minx,maxx+1,tile_px):
-                    tx1=min(maxx,tx0+tile_px-1); nx=tx1-tx0+1
+                for tile_x in range(tile_left,maxx+1,tile_px):
+                    tx0=max(minx,tile_x); tx1=min(maxx,tile_x+tile_px-1); nx=tx1-tx0+1
                     sl_depth=depth[ty0:ty1+1,tx0:tx1+1]
                     try:
-                        if np.all(sl_depth < min_face_depth):
+                        if plane is None and np.all(sl_depth < min_face_depth):
                             skipped_depth_tiles += 1
                             continue
                     except Exception as _qcv_exc:
@@ -4155,19 +4474,29 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
                     np.multiply(XX,a_x,out=av); np.multiply(YY,a_y,out=tv); np.add(av,tv,out=av); av += a_c
                     np.multiply(XX,b_x,out=bv); np.multiply(YY,b_y,out=tv); np.add(bv,tv,out=bv); bv += b_c
                     np.add(av,bv,out=cv); np.subtract(np.float32(1.0),cv,out=cv)
-                    # Shared terrain edges should rasterize without pinholes.  The normal
-                    # epsilon stays tiny for vector/schematic objects; the draped raster gets a
-                    # slightly conservative edge test so floating-point rounding cannot reveal
-                    # one-pixel cracks after panorama mapping.
+
+
                     epsb=np.float32(1e-4 if bool(fill_spec.get('raster_drape_texture',False)) else 1e-6)
                     np.greater_equal(av,-epsb,out=mv)
                     np.greater_equal(bv,-epsb,out=m2); np.logical_and(mv,m2,out=mv)
                     np.greater_equal(cv,-epsb,out=m2); np.logical_and(mv,m2,out=mv)
                     if not np.any(mv): continue
-                    np.multiply(av,np.float32(dep_s[0]-dep_s[2]),out=zv)
-                    zv += np.float32(dep_s[2])
-                    np.multiply(bv,np.float32(dep_s[1]-dep_s[2]),out=tv)
+                    z0, z1, z2 = dep_s
+                    if perspective:
+                        z0, z1, z2 = 1./z0, 1./z1, 1./z2
+                    np.multiply(av, np.float32(z0-z2), out=zv)
+                    zv += np.float32(z2)
+                    np.multiply(bv, np.float32(z1-z2), out=tv)
                     zv += tv
+                    if perspective:
+                        np.divide(1., zv, out=zv, where=zv > 0.)
+                    elif plane is not None:
+                        az, el = _pixel_world_directions(ray_context, nx, ny, tx0, ty0)
+                        normal, distance = plane
+                        projection = (normal[0] * np.sin(az) + normal[1] * np.cos(az)) * np.cos(el)
+                        projection += normal[2] * np.sin(el)
+                        zv.fill(np.inf)
+                        np.divide(distance, projection, out=zv, where=abs(projection) > 1.e-10)
                     mapped_texture_uv=None
                     if texture_uv_vertices is not None and tex_denom is not None and tex_coeff is not None:
                         tax,tay,tac,tbx,tby,tbc = tex_coeff
@@ -4212,13 +4541,28 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
                     if fast_simple and simple_rgba is not None and not intrinsic:
                         if int(simple_rgba[3]) < ath:
                             continue
-                        sl_depth[mv]=zv[mv]
-                        for ch in range(4):
-                            cc=sl_rgba[:,:,ch]; cc[mv]=simple_rgba[ch]
+                        if alpha_pass:
+                            if layer_tiles is not None:
+                                tile_id = (tile_x, tile_y)
+                                tile = layer_tiles.get(tile_id)
+                                if render_pass == 'opacity_depth' and tile is None:
+                                    tile = layer_tiles[tile_id] = np.full((tile_px, tile_px), np.inf, dtype=np.float32)
+                                if tile is None:
+                                    continue
+                                nearest = tile[ty0-tile_y:ty1-tile_y+1, tx0-tile_x:tx1-tile_x+1]
+                                if render_pass == 'opacity_depth':
+                                    np.minimum(nearest, zv, out=nearest, where=mv)
+                                    continue
+                                mv &= zv <= nearest
+                                # Adjacent facets can cover an identical pixel at the same depth.
+                                nearest[mv] = -np.inf
+                            _blend_depth_fragments(sl_rgba, mv, simple_rgba)
+                        else:
+                            sl_depth[mv] = zv[mv]
+                            sl_rgba[mv] = simple_rgba
                     else:
-                        # Keep the geometric visibility mask before applying texture alpha.
-                        # For a terrain-depth surface this mask is the DEM coverage and must
-                        # update depth even when the raster colour at that pixel is transparent.
+
+
                         if terrain_depth_surface:
                             np.copyto(m3, mv)
                         cols=_sample_rgba_from_fill_spec(fill_spec,XX,YY,pb,texture_uv=mapped_texture_uv)
@@ -4234,9 +4578,8 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
                         else:
                             np.greater_equal(aa,ath,out=m2); np.logical_and(mv,m2,out=mv)
                         if terrain_depth_surface:
-                            # Depth follows the DEM, not the raster alpha.  Clear colour on
-                            # transparent/NoData terrain fragments so the source photograph
-                            # remains visible there, while objects behind the terrain stay hidden.
+
+
                             sl_depth[m3]=zv[m3]
                             np.logical_not(mv,out=m2); np.logical_and(m3,m2,out=m2)
                             if np.any(m2):
@@ -4245,11 +4588,15 @@ def _compose_panorama_faces_zbuffer_40191(width, height, faces, scale=1.0, owner
                                 for ch in range(4):
                                     cc=sl_rgba[:,:,ch]; cc[mv]=cols[:,:,ch][mv]
                         else:
-                            if not np.any(mv): continue
-                            sl_depth[mv]=zv[mv]
-                            for ch in range(4):
-                                cc=sl_rgba[:,:,ch]; cc[mv]=cols[:,:,ch][mv]
-        processed += 1
+                            if alpha_pass:
+                                mv &= (aa > 0) & (aa < 255)
+                                _blend_depth_fragments(sl_rgba, mv, cols)
+                            else:
+                                mv &= aa == 255
+                                sl_depth[mv] = zv[mv]
+                                sl_rgba[mv] = cols[mv]
+        if render_pass != 'opacity_depth':
+            processed += 1
 
     if owner is not None:
         try:
@@ -4411,6 +4758,8 @@ def _append_polygon_faces_for_zbuffer(faces, sty, uv_base, depth_base, uv_top=No
     top_fill = _normalized_fill_spec_for_sty(sty, transparent_objects=transparent_objects)
     wall_col = _wall_color_from_fill_spec(top_fill, fallback=getattr(sty, 'fill_color', getattr(sty, 'color', QColor(180,180,180,255))), transparent_objects=transparent_objects)
     wall_fill = {'kind': 'simple', 'color': wall_col, 'outline_color': QColor(getattr(sty, 'color', wall_col)), 'outline_width': float(getattr(sty, 'width', 1.0) or 1.0), 'pen_style': getattr(sty, 'pen_style', QC.Qt_PenStyle_SolidLine)}
+    if 'opacity_layer' in top_fill:
+        wall_fill['opacity_layer'] = top_fill['opacity_layer']
 
     if uv_top is None or depth_top is None:
         for pts, dep in _iter_wrapped_runs_with_depth(uv_base, depth_base, wrap_width=wrap_width, min_len=3):
@@ -4452,6 +4801,8 @@ def _append_line_walls_for_zbuffer(faces, sty, uv_base, depth_base, uv_top, dept
     top_fill = _normalized_fill_spec_for_sty(sty, transparent_objects=transparent_objects)
     wall_col = _wall_color_from_fill_spec(top_fill, fallback=getattr(sty, 'fill_color', getattr(sty, 'color', QColor(180,180,180,255))), transparent_objects=transparent_objects)
     wall_fill = {'kind': 'simple', 'color': wall_col, 'outline_color': QColor(getattr(sty, 'color', wall_col)), 'outline_width': float(getattr(sty, 'width', 1.0) or 1.0), 'pen_style': getattr(sty, 'pen_style', QC.Qt_PenStyle_SolidLine)}
+    if 'opacity_layer' in top_fill:
+        wall_fill['opacity_layer'] = top_fill['opacity_layer']
     n = min(len(uv_base), len(uv_top), len(depth_base), len(depth_top))
     for i in range(max(0, n - 1)):
         bu0, bu1 = uv_base[i], uv_base[i+1]
@@ -4605,7 +4956,6 @@ def _select_uv_depth_by_indices(uvs, depths, indices, closed=True):
         pts.append([float(uvs[idxs[0], 0]), float(uvs[idxs[0], 1])])
         dep.append(float(depths[idxs[0]]))
     return np.asarray(pts, dtype=np.float64), np.asarray(dep, dtype=np.float64)
-
 
 
 def _prepare_pinhole_screen_metrics(ctx):
@@ -5143,7 +5493,6 @@ def _clip_zsegment_to_viewport(x0,y0,d0,x1,y1,d1,xmax,ymax):
     return vals if all(math.isfinite(v) for v in vals) else None
 
 
-
 def _draw_panorama_ztested_segment_4019(self, painter, uv0, uv1, d0, d1, depth_buf, scale, terrain_test=None):
 
     try:
@@ -5479,12 +5828,12 @@ def _draw_panorama_polygon_faces(self, painter, sty, surface_faces, wall_faces=N
     for face in surface_faces or ():
         d = _pano_face_mean_depth_scalar(face)
         if math.isfinite(d):
-            queue.append((d, 1, face))  
+            queue.append((d, 1, face))
     if wall_enabled:
         for face in wall_faces or ():
             d = _pano_face_mean_depth_scalar(face)
             if math.isfinite(d):
-                queue.append((d, 0, face))  
+                queue.append((d, 0, face))
     if not queue:
         return
     queue.sort(key=lambda item: item[0], reverse=True)
@@ -5668,6 +6017,94 @@ def _sample_z_array(z_sampler, arr_xy):
     return out
 
 
+def _feature_native_parts_camera_4040(geom, gtype, tr):
+
+
+
+    from ._geometry3d import native_z_parts
+    if gtype == QC.QgsWkbTypes_GeometryType_PointGeometry:
+        pts = geom.asMultiPoint() if geom.isMultipart() else [geom.asPoint()]
+        shapes = [pts] if pts else []
+    elif gtype == QC.QgsWkbTypes_GeometryType_LineGeometry:
+        shapes = geom.asMultiPolyline() if geom.isMultipart() else [geom.asPolyline()]
+    else:
+        polys = geom.asMultiPolygon() if geom.isMultipart() else [geom.asPolygon()]
+        shapes = [poly[0] for poly in polys if poly and poly[0]]
+    out_xy, source_xy = [], []
+    for part in shapes:
+        arr_src = _transform_points_array(part, None)
+        if arr_src.shape[0] == 0:
+            continue
+        source_xy.append(arr_src)
+        out_xy.append(_transform_points_array(part, tr))
+    return out_xy, native_z_parts(geom, source_xy,
+                       point_group=(gtype == QC.QgsWkbTypes_GeometryType_PointGeometry))
+
+
+def _feature_3d_profiles(self, arr_xy, z_sampler, sty, feat, native_z, h,
+                         *, enable_extrusion=True, kind='line'):
+
+    from ._geometry3d import altitude_profiles, absolute_field_value
+    mode = str(getattr(sty, 'altitude_mode', 'terrain') or 'terrain')
+    extr = str(getattr(sty, 'extrusion_mode', 'up') or 'up')
+    if mode == 'relative_z' and z_sampler is None:
+        raise ValueError('Mode Z relatif : un MNT est nécessaire')
+    if (getattr(sty,'geometry_source','custom') == 'qgis' and
+            mode == 'terrain' and z_sampler is None):
+        raise ValueError('QGIS 3D fixé au terrain : sélectionner un MNT dans QCALVIEW')
+    if extr == 'to_ground' and mode != 'terrain' and z_sampler is None and enable_extrusion:
+        raise ValueError('Extrusion vers terrain : sélectionner un MNT de référence')
+    qgis_bind = str(getattr(sty, 'qcv_binding', '') or '')
+    if mode == 'terrain' and qgis_bind == 'vertex':
+        ground = _sample_z_array(z_sampler, arr_xy)
+    elif mode == 'terrain' and qgis_bind == 'centroid':
+        ground = np.full(arr_xy.shape[0], _sample_centroid_ground(z_sampler, arr_xy), dtype=np.float64)
+    elif mode == 'terrain':
+        ground, _, _ = _effective_base_z_array(
+            self, arr_xy, z_sampler, geometry_kind=kind,
+            force_horizontal=(kind == 'polygon'))
+    elif mode == 'relative_z' or (extr == 'to_ground' and enable_extrusion):
+
+        if qgis_bind == 'centroid':
+            ground = np.full(arr_xy.shape[0], _sample_centroid_ground(z_sampler, arr_xy), dtype=np.float64)
+        else:
+            ground = _sample_z_array(z_sampler, arr_xy)
+    else:
+
+
+        ground = np.zeros(arr_xy.shape[0], dtype=np.float64)
+    field_z = (absolute_field_value(feat, str(getattr(sty, 'absolute_z_field', '') or ''))
+               if mode == 'attribute_z' else None)
+    base,top = altitude_profiles(ground, altitude_mode=mode, extrusion_mode=extr,
+                                 native_z=native_z, attribute_z=field_z, height=h,
+                                 extrude=bool(enable_extrusion),
+                                 z_scale=float(getattr(sty,'qcv_z_scale',1.0)),
+                                 z_offset=float(getattr(sty,'qcv_z_offset',0.0)))
+    snapshot=getattr(self,'_qcv_scene3d_capture',None)
+    if snapshot is not None:
+        try:
+            from ._scene3d import resolved_record
+            layer=getattr(sty,'layer',None)
+            crs=getattr(self,'_camera_metric_project_crs',lambda:None)()
+            crs_name=crs.authid() if crs is not None else ''
+            from ._qgis3d_bridge import _vertical_id
+            record=resolved_record(
+                layer_id=layer.id() if layer is not None else '',
+                feature_id=feat.id(),crs=crs_name,
+                vertical_crs=_vertical_id(layer) if layer is not None else '',
+                coords_xy=arr_xy,base_z=base,top_z=top,
+                geometry_kind=kind,altitude_mode=mode,extrusion_mode=extr,
+                z_scale=getattr(sty,'qcv_z_scale',1.0),
+                z_offset=getattr(sty,'qcv_z_offset',0.0),
+                parameter_source=(getattr(sty,'qcv_geometry_spec',{}) or {}).get('source','QCALVIEW'),
+                binding=getattr(sty,'qcv_binding','vertex'))
+            snapshot.add(record)
+        except (AttributeError,TypeError,ValueError,RuntimeError) as exc:
+            from ._log import qcv_log
+            qcv_log('3D scene capture skipped invalid feature: %s' % exc,'3D/SCENE','WARNING')
+    return base,top
+
+
 def _effective_base_z_array(self, arr_xy, z_sampler, geometry_kind='polygon', force_horizontal=False):
 
     arr_xy = np.asarray(arr_xy, dtype=np.float64)
@@ -5700,8 +6137,7 @@ _SCHEMATIC_SVG_TEXTURE_CACHE = {}
 
 def _schematic_svg_texture(primitive, target_w_px=256, target_h_px=None):
 
-    # Keep preview textures bounded, but allow high-resolution exports to request
-    # the actual projected SVG size (callers still bucket/cap the requested size).
+
     target_w_px = max(16, min(6144, int(round(target_w_px))))
     if target_h_px is None:
         target_h_px = target_w_px
@@ -5791,8 +6227,7 @@ def _schematic_svg_texture(primitive, target_w_px=256, target_h_px=None):
 
     _SCHEMATIC_SVG_TEXTURE_CACHE[key] = img
 
-    # Large export SVGs can be several tens of MB each. Keep the cache useful without
-    # allowing high-resolution exports to accumulate gigabytes of QImage buffers.
+
     try:
         def _img_bytes(_img):
             fn = getattr(_img, 'sizeInBytes', None)
@@ -5813,18 +6248,10 @@ def _schematic_svg_texture(primitive, target_w_px=256, target_h_px=None):
     return img
 
 
-
-
 def _apply_deferred_panorama_raster_texture_4207(rgba, depth, scale, ctx, texture, extent):
-    """Colour an already-rasterized panoramic DEM using screen-pixel rays.
 
-    Geometry and texturing are deliberately separated. The terrain mesh only
-    produces radial depth.  For every terrain pixel, this routine inverts the
-    panorama projection, reconstructs the world XY position from the camera ray
-    and radial depth, then samples the QGIS-rendered raster texture directly.
-    No texture coordinate is transported through terrain triangles, so texture
-    seams/T-junctions cannot create gaps in the draped raster.
-    """
+
+
     try:
         if not isinstance(rgba, np.ndarray) or not isinstance(depth, np.ndarray):
             return rgba
@@ -5848,8 +6275,7 @@ def _apply_deferred_panorama_raster_texture_4207(rgba, depth, scale, ctx, textur
         vf = math.radians(max(1.0e-6, float(ctx.get('VFOV', 180.0))))
         is360 = bool(ctx.get('is360', False))
 
-        # Pixel centres in full-resolution panorama coordinates. Horizontal ray
-        # angles depend only on X, so compute that part once for the whole frame.
+
         x_full = (np.arange(sw, dtype=np.float32) + np.float32(0.5)) / np.float32(sc)
         if is360:
             alpha = x_full.astype(np.float64) * (2.0 * math.pi / W) - math.pi
@@ -5863,7 +6289,7 @@ def _apply_deferred_panorama_raster_texture_4207(rgba, depth, scale, ctx, textur
         fwd = np.asarray(ctx.get('f'), dtype=np.float64)
         if r.size < 3 or up.size < 3 or fwd.size < 3:
             return rgba
-        # Horizontal component of the unit ray in world coordinates.
+
         hx = (sin_a * np.float32(r[0]) + cos_a * np.float32(fwd[0])).astype(np.float32, copy=False)
         hy = (sin_a * np.float32(r[1]) + cos_a * np.float32(fwd[1])).astype(np.float32, copy=False)
 
@@ -5871,7 +6297,7 @@ def _apply_deferred_panorama_raster_texture_4207(rgba, depth, scale, ctx, textur
             vf = float(_validated_vfov_for_cylindrical(float(ctx.get('VFOV', 0.0)),
                                                         float(ctx.get('HFOV', 0.0)),
                                                         int(round(W)), int(round(H))))
-            # The projector helper returns radians.
+
             if not (math.isfinite(vf) and 1.0e-6 < vf < math.pi - 1.0e-3):
                 vf = math.radians(max(1.0e-6, float(ctx.get('VFOV', 90.0))))
             fy = (H * 0.5) / max(1.0e-9, math.tan(vf * 0.5))
@@ -5886,9 +6312,7 @@ def _apply_deferred_panorama_raster_texture_4207(rgba, depth, scale, ctx, textur
         cy = np.float32(float(ctx.get('cy', 0.0)))
         upx = np.float32(up[0]); upy = np.float32(up[1])
 
-        # Keep peak memory bounded on large 360° exports.  A 192-row tile needs
-        # only a handful of temporary float arrays instead of duplicating the
-        # complete panorama several times.
+
         tile_rows = 192
         for y0 in range(0, sh, tile_rows):
             y1 = min(sh, y0 + tile_rows)
@@ -5908,8 +6332,8 @@ def _apply_deferred_panorama_raster_texture_4207(rgba, depth, scale, ctx, textur
                 return rgba
             cos_b = np.cos(beta).astype(np.float32, copy=False)[:, None]
             sin_b = np.sin(beta).astype(np.float32, copy=False)[:, None]
-            # world_dir = cos(beta)*(sin(alpha)*right + cos(alpha)*forward)
-            #             + sin(beta)*up
+
+
             dir_x = cos_b * hx[None, :] + sin_b * upx
             dir_y = cos_b * hy[None, :] + sin_b * upy
             world_x = cx + dep * dir_x
@@ -5923,8 +6347,8 @@ def _apply_deferred_panorama_raster_texture_4207(rgba, depth, scale, ctx, textur
             tx = np.clip(np.rint(uu * np.float32(max(0, tw - 1))), 0, max(0, tw - 1)).astype(np.int32)
             ty = np.clip(np.rint(vv * np.float32(max(0, th - 1))), 0, max(0, th - 1)).astype(np.int32)
             cols = tex[ty, tx]
-            # Alpha/NoData affects colour only.  Terrain depth was already written
-            # in the previous pass and remains available for object occlusion.
+
+
             colour_mask = valid & (cols[:, :, 3] > 0)
             if np.any(colour_mask):
                 tile = rgba[y0:y1]
@@ -5958,13 +6382,9 @@ def _raster_drape_mesh_shape(self, extent, render_quality='high'):
 
 def _raster_drape_panorama_mesh(self, extent, cam_pt, maxdist, yaw, HFOV, is360, z_sampler,
                                   render_quality='high', export_mode=False):
-    """Build a camera-centred polar terrain mesh for panoramic draping.
 
-    A rectangular XY grid is efficient for PINHOLE, but cells which straddle the
-    panorama seam or pass close to the observer can project to enormous wedges.
-    A polar mesh keeps angular edges aligned with the cylindrical/equirectangular
-    projection and uses progressively larger radial cells away from the camera.
-    """
+
+
     try:
         cx=float(cam_pt.x()); cy=float(cam_pt.y())
         xmin=float(extent.xMinimum()); xmax=float(extent.xMaximum())
@@ -5976,19 +6396,12 @@ def _raster_drape_panorama_mesh(self, extent, cam_pt, maxdist, yaw, HFOV, is360,
     except Exception:
         radius=20000.0
     radius=max(25.0,min(radius,50000.0))
-    # Panorama terrain depth must remain continuous even outside the draped
-    # raster's own extent.  Keep the terrain mesh out to QCALVIEW's view radius;
-    # texture UVs outside [0,1] simply produce transparent colour, while the DEM
-    # still contributes depth for correct object occlusion.
+
 
     q=str(render_quality or 'high').lower()
     preview=bool(getattr(self,'_memory_guard_in_preview',False)) and not bool(export_mode)
-    # Interactive panorama draping must stay substantially lighter than the
-    # final export. A denser polar mesh is visually clean, but its
-    # 0.75--1.5 degree angular sampling generated tens of thousands of faces
-    # on wide panoramas and made every refresh prohibitively expensive.
-    # Texture interpolation hides a much coarser terrain tessellation very well,
-    # so keep previews intentionally sparse and reserve the finer mesh for export.
+
+
     if preview:
         ang_step=6.0 if q=='low' else 4.5 if q=='normal' else 3.0
         radial_count=16 if q=='low' else 20 if q=='normal' else 24
@@ -6001,7 +6414,7 @@ def _raster_drape_panorama_mesh(self, extent, cam_pt, maxdist, yaw, HFOV, is360,
         start=float(yaw)-180.0
     else:
         span=max(1.0,min(360.0,float(HFOV)))
-        # A small side margin avoids tiny holes exactly on the viewport borders.
+
         margin=max(ang_step*2.0,min(4.0,0.025*span))
         span=min(360.0,span+2.0*margin)
         start=float(yaw)-0.5*span
@@ -6009,18 +6422,16 @@ def _raster_drape_panorama_mesh(self, extent, cam_pt, maxdist, yaw, HFOV, is360,
     n_ang=min(180 if preview else 360,n_ang)
     az=np.radians(np.linspace(start,start+span,n_ang+1,dtype=np.float64))
 
-    # Do not create a vertex exactly below the camera.  At r=0 all azimuths map
-    # to one world point with different texture UVs, which is the source of the
-    # large triangular wedges seen in panoramic previews.
+
     rmin=max(0.75,min(3.0,radius*0.00025))
     radial_count=max(12,int(radial_count))
     rr=np.geomspace(rmin,radius,radial_count,dtype=np.float64)
-    # Insert a few almost-linear near rings for smoother foreground/nadir coverage.
+
     near_end=min(radius,max(8.0,rmin*8.0))
     near=np.linspace(rmin,near_end,5 if preview else 7,dtype=np.float64)
     rr=np.unique(np.concatenate((near,rr)))
 
-    # QCALVIEW azimuth convention: 0° north (+Y), 90° east (+X).
+
     sin_a=np.sin(az); cos_a=np.cos(az)
     X=cx+rr[:,None]*sin_a[None,:]
     Y=cy+rr[:,None]*cos_a[None,:]
@@ -6051,16 +6462,14 @@ def _raster_drape_panorama_mesh(self, extent, cam_pt, maxdist, yaw, HFOV, is360,
         row=ir*cols; row2=(ir+1)*cols
         for ia in range(n_ang):
             a=row+ia; b=a+1; c=row2+ia+1; d=row2+ia
-            # Do not discard cells outside the texture extent.  They carry no
-            # raster colour (UV alpha is transparent) but they are still part of the
-            # continuous DEM depth surface used to occlude projected objects.
+
+
             if not (math.isfinite(z[a]) and math.isfinite(z[b]) and math.isfinite(z[c]) and math.isfinite(z[d])):
                 continue
             tris.append((a,b,c)); tris.append((a,c,d))
     if not tris:
         return None
     return pts,z,texuv,tris
-
 
 
 def _polygon_area_xy_4208(ring):
@@ -6080,13 +6489,9 @@ def _polygon_area_xy_4208(ring):
 
 
 def _is_large_ground_polygon_4208(ring, camera_xy=None, maxdist=None):
-    """Heuristic for the screen-space/deferred polygon path.
 
-    Small polygons are cheaper and more exact through the historical triangulation.
-    Kilometre-scale polygons close to the camera are the pathological case: a few
-    huge terrain-spanning triangles interpolate Z through the polygon interior and
-    can fall below the real DEM, creating triangular holes after terrain occlusion.
-    """
+
+
     try:
         arr=np.asarray(ring,dtype=np.float64)
         if arr.ndim!=2 or arr.shape[0]<3:
@@ -6097,8 +6502,8 @@ def _is_large_ground_polygon_4208(ring, camera_xy=None, maxdist=None):
         area=_polygon_area_xy_4208(arr)
         if diag>=1200.0 or area>=350000.0:
             return True
-        # Also catch broad polygons which occupy a significant fraction of the
-        # active render radius even if their area is small (river/road slivers).
+
+
         try:
             if maxdist is not None and float(maxdist)>0.0 and diag>=0.28*float(maxdist):
                 return True
@@ -6110,7 +6515,7 @@ def _is_large_ground_polygon_4208(ring, camera_xy=None, maxdist=None):
 
 
 def _point_in_ring_mask_4208(world_x, world_y, ring):
-    """Vectorised even/odd point-in-polygon test for one exterior ring."""
+
     try:
         rr=np.asarray(ring,dtype=np.float64)
         if rr.ndim!=2 or rr.shape[0]<3 or rr.shape[1]<2:
@@ -6141,21 +6546,10 @@ def _point_in_ring_mask_4208(world_x, world_y, ring):
         return np.zeros(world_x.shape,dtype=np.bool_)
 
 
-
 def _repair_internal_panorama_depth_gaps_4208(depth):
-    """Fill only *internal* holes in a panorama terrain depth image.
 
-    The polar DEM mesh is intentionally sparse for interactive rendering.  In a
-    nonlinear panorama projection a sparse, otherwise valid terrain mesh can leave
-    uncovered screen pixels between projected faces.  Those holes are not DEM
-    NoData: they are rasterisation/tessellation gaps.  We seed them by interpolating
-    between finite terrain samples in the same screen column (and only between the
-    first/last finite sample, never into the sky/outside the terrain envelope).
 
-    A boolean mask is returned so the seeded pixels can subsequently be snapped
-    back to the real DEM by ray/DEM intersection without touching the already valid
-    terrain depth.
-    """
+
     try:
         d=np.asarray(depth,dtype=np.float32)
         if d.ndim!=2 or d.size==0:
@@ -6164,10 +6558,8 @@ def _repair_internal_panorama_depth_gaps_4208(depth):
         valid=np.isfinite(out)&(out>np.float32(0.0))
         repaired=np.zeros_like(valid,dtype=np.bool_)
         h,w=out.shape
-        # Vertical interpolation is deliberately preferred: for ordinary landscape
-        # panoramas the terrain is a continuous surface below the local horizon,
-        # while the sky must remain untouched.  Filling only bounded runs prevents
-        # extrapolation above the horizon or below an unobserved nadir/pole.
+
+
         for x in range(w):
             ids=np.flatnonzero(valid[:,x])
             if ids.size<2:
@@ -6201,13 +6593,9 @@ def _repair_internal_panorama_depth_gaps_4208(depth):
 
 def _refine_repaired_panorama_depth_tile_4208(self, sd, repaired, y0, scale, ctx,
                                                  z_sampler, height_offset, maxdist, cam_pt):
-    """Snap interpolated depth-gap seeds back onto DEM(+offset) along camera rays.
 
-    Only pixels marked as repaired are evaluated.  A finite-difference Newton step
-    accounts for terrain slope along the ray, so repaired pixels follow the actual
-    DEM rather than a screen-space interpolation.  Failure to converge leaves the
-    harmless interpolated seed in place; existing valid mesh depth is never changed.
-    """
+
+
     try:
         if z_sampler is None or repaired is None:
             return sd
@@ -6255,9 +6643,8 @@ def _refine_repaired_panorama_depth_tile_4208(self, sd, repaired, y0, scale, ctx
         cx=float(ctx.get('cx',float(cam_pt.x()))); cy=float(ctx.get('cy',float(cam_pt.y()))); cz=float(ctx.get('cam_z',0.0))
         batch=getattr(z_sampler,'batch',None)
         if not callable(batch):
-            # Scalar fallback is intentionally avoided here: thousands of Python
-            # calls would defeat the purpose of the deferred renderer.  The seed is
-            # still much better than a transparent gap.
+
+
             return arr
         try:
             md=float(maxdist) if maxdist is not None and float(maxdist)>0.0 else 50000.0
@@ -6275,8 +6662,7 @@ def _refine_repaired_panorama_depth_tile_4208(self, sd, repaired, y0, scale, ctx
             zz=_apply_pov_curvature_to_z(self,pts,zz,cam_xy,k_refraction=0.0)
             return np.asarray(zz,dtype=np.float64)+float(height_offset),wx,wy
 
-        # One Newton step in preview, two for export/high-cost paths.  Finite
-        # differencing captures local DEM slope along the ray unlike dz alone.
+
         iters=1 if bool(getattr(self,'_memory_guard_in_preview',False)) else 2
         active=ok & np.isfinite(dist) & (dist>0.0)
         for _ in range(max(1,iters)):
@@ -6308,14 +6694,10 @@ def _refine_repaired_panorama_depth_tile_4208(self, sd, repaired, y0, scale, ctx
         return sd
 
 
-
 def _deferred_polygon_screen_bbox_4208(self, rings, ctx, z_sampler, height_offset, cam_pt, maxdist, scale):
-    """Return a generous scaled-screen bbox for a deferred ground polygon.
 
-    This bbox is only a performance guard for direct ray/DEM intersection; it does
-    not define polygon visibility. Boundary segments are densified in map space so
-    long river/territory edges do not under-estimate their panorama footprint.
-    """
+
+
     try:
         samples=[]
         max_pts=1200
@@ -6357,8 +6739,8 @@ def _deferred_polygon_screen_bbox_4208(self, rings, ctx, z_sampler, height_offse
         u=uv[good,0]*float(scale); v=uv[good,1]*float(scale)
         sw=max(1,int(round(float(ctx.get('width',1))*float(scale))))
         sh=max(1,int(round(float(ctx.get('height',1))*float(scale))))
-        # Very wide full-360 footprints are cheaper/safer as a full-width window;
-        # vertical limits still remove the large sky region.
+
+
         x0=float(np.min(u)); x1=float(np.max(u)); y0=float(np.min(v)); y1=float(np.max(v))
         mx=max(10.0,0.025*sw); my=max(12.0,0.08*sh)
         if bool(ctx.get('is360',False)) and (x1-x0)>0.70*sw:
@@ -6375,23 +6757,17 @@ def _deferred_polygon_screen_bbox_4208(self, rings, ctx, z_sampler, height_offse
 
 def _direct_ground_depth_for_missing_pixels_4208(self, sd, missing_mask, x0, y0, scale, ctx,
                                                    z_sampler, height_offset, maxdist, cam_pt):
-    """Resolve missing panorama ground depth by direct ray/DEM intersection.
 
-    The solve is expressed in horizontal distance from the camera.  For ordinary
-    ground surfaces (height_offset ~= 0), f(s)=rayZ(s)-DEM(s) starts above ground;
-    the first positive-to-negative crossing is bracketed on logarithmic distance
-    samples and refined by bisection.  This path is used only for pixels where the
-    sparse panorama terrain mesh produced no depth.
-    """
+
+
     try:
         arr=np.asarray(sd,dtype=np.float32)
         miss=np.asarray(missing_mask,dtype=np.bool_)
         iy,ix=np.nonzero(miss)
         if iy.size==0 or z_sampler is None:
             return arr
-        # Raised canopy surfaces can place the camera below the mathematical
-        # DEM+offset surface outside the polygon. Keep the legacy mesh path for
-        # those; this path targets true ground/fill polygons only.
+
+
         if abs(float(height_offset))>1e-6:
             return arr
         sc=max(1e-9,float(scale)); W=max(1.0,float(ctx.get('width',arr.shape[1]))); H=max(1.0,float(ctx.get('height',arr.shape[0])))
@@ -6434,14 +6810,14 @@ def _direct_ground_depth_for_missing_pixels_4208(self, sd, missing_mask, x0, y0,
             return rayz-zz
         ids_all=np.flatnonzero(ok)
         if ids_all.size==0: return arr
-        # Camera is expected above the ground.  Evaluate a short first step rather
-        # than s=0 to avoid repeated sampling of the same camera pixel.
+
+
         prev_s=np.full(ids_all.size,0.25,dtype=np.float64)
         prev_f=sample_f(ids_all,prev_s)
         active=np.isfinite(prev_f)&(prev_f>0.0)
         lo=np.zeros(ids_all.size,dtype=np.float64); hi=np.zeros(ids_all.size,dtype=np.float64); found=np.zeros(ids_all.size,dtype=np.bool_)
-        # Logarithmic distances capture both near-camera foreground and kilometre
-        # scale terrain with a small, predictable number of DEM batch reads.
+
+
         steps=np.geomspace(0.75,md,15,dtype=np.float64)
         for ss in steps:
             pos=np.flatnonzero(active & ~found)
@@ -6462,7 +6838,7 @@ def _direct_ground_depth_for_missing_pixels_4208(self, sd, missing_mask, x0, y0,
         good=np.isfinite(troot)&(troot>0.0)&(sroot<=md*1.001)
         if np.any(good):
             target=np.flatnonzero(miss)
-            # ids index the flattened miss list / ray arrays, not the tile itself.
+
             gy=iy[ids[good]]; gx=ix[ids[good]]
             arr[gy,gx]=troot[good].astype(np.float32,copy=False)
         return arr
@@ -6474,12 +6850,9 @@ def _direct_ground_depth_for_missing_pixels_4208(self, sd, missing_mask, x0, y0,
 
 def _deferred_panorama_surface_depth_4208(self, ctx, scale, cam_pt, maxdist, yaw, HFOV, is360,
                                            z_sampler, render_quality, height_offset, cache):
-    """Return a panorama depth surface for DEM + constant vertical offset.
 
-    The mesh is independent from polygon topology.  It is therefore shared by all
-    large polygons using the same height during one render and cannot create the
-    long cross-polygon triangles which caused gaps on kilometre-scale polygons.
-    """
+
+
     try:
         key=(round(float(height_offset),3),str(render_quality or 'high').lower(),round(float(scale),5),
              round(float(maxdist or 0.0),2),round(float(yaw),3),round(float(HFOV),3),bool(is360))
@@ -6538,14 +6911,9 @@ def _deferred_panorama_surface_depth_4208(self, ctx, scale, cam_pt, maxdist, yaw
 def _apply_deferred_panorama_polygon_surface_4208(self, rgba, depth, scale, ctx, descriptor,
                                                     cam_pt, maxdist, yaw, HFOV, is360,
                                                     z_sampler, render_quality, surface_cache):
-    """Paint a large terrain-conforming polygon in screen space.
 
-    A DEM(+height) surface supplies depth.  For each visible surface pixel we
-    reconstruct world XY from the panorama ray, test that XY against the polygon,
-    then apply the QCALVIEW fill.  No polygon-wide triangulation is involved.
-    Returns a mask of pixels which belong to this deferred surface so the legacy
-    horizon mask cannot erase the correctly depth-tested surface afterwards.
-    """
+
+
     try:
         if rgba is None or depth is None or ctx is None or z_sampler is None:
             return None
@@ -6604,10 +6972,8 @@ def _apply_deferred_panorama_polygon_surface_4208(self, rgba, depth, scale, ctx,
                 sd=_refine_repaired_panorama_depth_tile_4208(
                     self,sd,_rep_tile,y0,sc,ctx,z_sampler,offset,maxdist,cam_pt
                 )
-            # Sparse panorama terrain meshes can leave large wedges which touch
-            # the surface boundary; they are not "internal" gaps and therefore cannot be
-            # repaired by internal-gap interpolation. Resolve only still-missing pixels by direct
-            # ray/DEM intersection, restricted to the polygon's screen footprint.
+
+
             if _direct_bbox is not None:
                 bx0,bx1,by0,by1=_direct_bbox
                 iy0=max(y0,by0); iy1=min(y1,by1)
@@ -6639,9 +7005,8 @@ def _apply_deferred_panorama_polygon_surface_4208(self, rgba, depth, scale, ctx,
             for ring in rings:
                 inside |= _point_in_ring_mask_4208(world_x,world_y,ring)
             front=valid&inside&np.isfinite(world_x)&np.isfinite(world_y)
-            # The surface itself must be in front of (or coincide with) the scene
-            # depth accumulated so far. A small metric epsilon handles equal DEM
-            # samples without allowing visibly rear geometry to leak through.
+
+
             main_d=depth[y0:y1]
             front &= (sd <= (main_d + np.float32(0.05)))
             if not np.any(front):
@@ -6764,8 +7129,8 @@ def _build_raster_drape_faces(self, cam_pt, cam_z, cam_crs, proj, width, height,
             return []
 
     if panoramic:
-        # Deferred texturing: panorama terrain triangles carry geometry/depth only.
-        # Raster colour is sampled afterwards from reconstructed screen-pixel world XY.
+
+
         fill_spec={
             'kind':'simple','color':QColor(0,0,0,0),
             'target_alpha':255,'depth_alpha_threshold':1,
@@ -6787,11 +7152,8 @@ def _build_raster_drape_faces(self, cam_pt, cam_z, cam_crs, proj, width, height,
         xyz=np.column_stack((pts,z))
         extra={'remaining':max(16000,min(180000,len(tris)*4))}
         wrap_width=float(width) if bool(is360) else None
-        # The polar mesh is already tessellated coherently.  Do NOT adaptively split
-        # individual terrain triangles here: on cylindrical/equirectangular projections an
-        # independently split shared edge becomes a T-junction and produces visible empty
-        # seams between adjacent textured cells.  Keeping the source mesh conforming also
-        # preserves the performance benefit of the conforming source mesh.
+
+
         pfaces=panorama_faces_from_world_mesh(
             ctx,xyz,tris,radius,texture_uv=None,wrap_width=wrap_width,
             role='raster_drape',metadata={'projection_family':'PANORAMA','raster_drape':True},
@@ -6839,11 +7201,8 @@ def _draw_raster_drape_pinhole(self, painter, cam_pt, cam_z, cam_crs, proj, widt
         scale=0.50 if q=='low' else 0.70 if q=='normal' else 0.85
     else:
         scale=1.0
-    # PINHOLE previews previously had no dedicated memory guard.  A very large
-    # source image (e.g. 50+ MP) combined with a DEM/BD ALTI drape could allocate
-    # hundreds of MB for RGBA+depth before texture sampling, and QGIS 4/NumPy
-    # could terminate natively instead of raising MemoryError.  Cap only the
-    # interactive drape buffer; final exports keep full requested resolution.
+
+
     if bool(getattr(self, '_rendering_now', False)):
         target_px = 3_000_000 if q=='low' else 5_000_000 if q=='normal' else 8_000_000
         px = max(1.0, float(width) * float(height) * float(scale) * float(scale))
@@ -6870,7 +7229,7 @@ def _panorama_face_fill_dict_419(face, fill_spec, pattern_bbox=None):
         dep=tuple(float(face.radial_depth[i]) for i in range(3))
         if not all(math.isfinite(v) for pt in uv for v in pt): return None
         if not all(math.isfinite(v) and v>0.0 for v in dep): return None
-        out={'uv':uv,'depths':dep,'fill_spec':fill_spec}
+        out={'uv':uv,'depths':dep,'fill_spec':fill_spec, 'world_xyz': getattr(face, 'world_xyz', None)}
         if pattern_bbox is not None: out['pattern_bbox']=tuple(float(v) for v in pattern_bbox)
         elif fill_spec and str(fill_spec.get('kind','simple')).lower()!='simple':
             out['pattern_bbox']=(min(p[0] for p in uv),max(p[0] for p in uv),min(p[1] for p in uv),max(p[1] for p in uv))
@@ -6905,8 +7264,11 @@ def _panorama_wall_fill_spec_419(sty, top_fill, transparent_objects=False):
         transparent_objects=transparent_objects
     )
     c=QColor(wall_col)
-    return {'kind':'simple','color':c,'target_alpha':c.alpha(),'depth_alpha_threshold':1}
-
+    spec = {'kind': 'simple', 'color': c, 'target_alpha': c.alpha() if transparent_objects else 255,
+            'depth_alpha_threshold': 1}
+    if 'opacity_layer' in top_fill:
+        spec['opacity_layer'] = top_fill['opacity_layer']
+    return spec
 
 
 def _draw_panorama_zfaces_fallback_419(painter, faces):
@@ -6939,9 +7301,8 @@ def _panorama_zbuffer_scale_for_preview_419(self,width,height,has_texture=False,
     preview=bool(getattr(self,'_memory_guard_in_preview',False))
     if preview:
         if has_raster_drape:
-            # A terrain texture covers a large fraction of the viewport. Rasterizing
-            # its z-buffer close to the source photograph resolution is extremely
-            # expensive and brings little benefit in the interactive viewer.
+
+
             target=2_500_000 if q=='low' else 4_500_000 if q=='normal' else 8_000_000
         else:
             target=3_000_000 if q=='low' else 7_000_000 if q=='normal' else 24_000_000
@@ -7045,12 +7406,8 @@ def _append_schematic_primitives_for_panorama_zbuffer_419(faces, primitives, sty
             if pr.role=='wall' and not bool(getattr(style,'fill_walls',True)): do_fill=False
             if do_fill: _append_panorama_faces_for_zbuffer_419(faces,pf,{'kind':'simple','color':fill,'target_alpha':fill.alpha(),'depth_alpha_threshold':1},terrain_culler=terrain_face_culler)
             if bool(getattr(pr,'outline',False)):
-                # Closed schematic outlines can become pathological in panorama when a large
-                # polygon lies close to the camera. The adaptive midpoint projector used for
-                # general polylines may repeatedly subdivide such segments and has caused
-                # native access violations under Qt5/QGIS 3.44. For polygon outlines we do
-                # not need that subdivision: the fill already carries the projected surface.
-                # Project the sanitized vertices in one vectorized pass instead.
+
+
                 try:
                     _outline_xyz=np.asarray(xyz,dtype=np.float64)
                     if _outline_xyz.ndim==2 and _outline_xyz.shape[0]>=2:
@@ -7113,7 +7470,7 @@ def _append_schematic_primitives_for_zbuffer(faces, deferred_edges, primitives, 
     if not primitives:
         return False
     handled = False
-    wrap_width = None  
+    wrap_width = None
     appearance = (definition or {}).get('appearance', {}) or {}
     lod = (definition or {}).get('lod', {}) or {}
     simple_min = float(lod.get('simple_min_px', 2.0) or 2.0)
@@ -7150,7 +7507,6 @@ def _append_schematic_primitives_for_zbuffer(faces, deferred_edges, primitives, 
             top, bottom = min(p[1] for p in uv_vals), max(p[1] for p in uv_vals)
             if right <= left or bottom <= top:
                 continue
-
 
 
             bw = max(1.0, float(right - left))
@@ -7261,15 +7617,185 @@ def _append_schematic_primitives_for_zbuffer(faces, deferred_edges, primitives, 
     return handled
 
 
+def _prepare_terrain_scene(self, cam_pt, cam_z, cam_crs, proj, width, height,
+                           yaw, pitch, roll, HFOV, VFOV, is360, maxdist,
+                           ground_sampler, occ_sampler, raster_drape_active,
+                           relief_mode, render_quality='high'):
+    from ._depth_scene import (
+        scene_terrain_hits, sample_texture_on_hits, over_rgba, terrain_grid, terrain_outline,
+    )
+    from ._wireframe_screen import fast_raster_sampler
+
+    scale = _panorama_zbuffer_scale_for_preview_419(
+        self, width, height, has_raster_drape=raster_drape_active)
+    scale = min(scale, math.sqrt(54_000_000 / max(1, width * height)))
+    W, H = max(2, round(width * scale)), max(2, round(height * scale))
+    radius = float(maxdist or 20000.0)
+    if not 0.0 < radius <= 200000.0:
+        raise ValueError('Invalid terrain visibility radius')
+
+    dem = self.cmb_dem.currentLayer()
+    separate = self.cb_occ_separate.isChecked()
+    mask_layer = self.cmb_occ_dem.currentLayer() if separate else dem
+    cam_xy = (float(cam_pt.x()), float(cam_pt.y()))
+    curvature = self.cb_curvature.isChecked()
+    earth = float(self.d_earth_radius_km.value()) * 1000.0
+    depth_enabled = self.cb_occ_terrain.isChecked() and not self.cb_debug_no_occ.isChecked()
+    compare_mask = (depth_enabled or raster_drape_active) and not self.cb_debug_no_occ.isChecked()
+
+    def intersections(layer, sampler, keep_xy, *, interpolate):
+        if sampler is None:
+            return np.full((H, W), np.inf, dtype=np.float32), None, None
+        native_step = 2.
+        if layer is not None and layer.crs() == cam_crs:
+            native_step = min(abs(layer.rasterUnitsPerPixelX()), abs(layer.rasterUnitsPerPixelY()))
+        step = max(.5, min(5., native_step, float(self.d_rad_step.value())))
+        source = str(layer.source()) if layer is not None else ''
+        stamp = None
+        try:
+            stat = os.stat(source.split('|', 1)[0])
+            stamp = (stat.st_mtime_ns, stat.st_size)
+        except (OSError, ValueError):
+            pass
+        key = (layer.id() if layer is not None else '', source, stamp, cam_crs.authid(),
+               cam_xy, cam_z, proj, W, H, yaw, pitch, roll, HFOV, VFOV,
+               is360, radius, step, curvature, earth, interpolate)
+        cache = getattr(self, '_qcv_terrain_hits', None)
+        if cache is None:
+            cache = self._qcv_terrain_hits = {}
+        entry = cache.get(keep_xy)
+        if not keep_xy and cache.get(True, (None,))[0] == key:
+            return cache[True][1][0], None, None
+        if entry is not None and entry[0] == key:
+            return entry[1]
+        fast = fast_raster_sampler(layer, cam_crs, sampler, interpolate=interpolate)
+        try:
+            result = scene_terrain_hits(
+                cam_xy, cam_z, proj, W, H, yaw, pitch, roll, HFOV, VFOV,
+                is360, radius, step, fast, curvature_enabled=curvature,
+                earth_radius=earth, want_xy=keep_xy)[:3]
+        finally:
+            if fast is not sampler:
+                fast.close()
+        if W * H <= 3_000_000:
+            cache[keep_xy] = (key, result)
+        else:
+            cache.pop(keep_xy, None)
+        return result
+
+    # Ground coordinates always come from the positioning surface.
+    # The mask supplies depth only, including for ground-draped vectors.
+    ground, xhit, yhit = intersections(dem, ground_sampler, True, interpolate=True)
+    if not compare_mask or occ_sampler is None:
+        occluder = None
+    elif separate and mask_layer != dem:
+        occluder, _, _ = intersections(mask_layer, occ_sampler, False, interpolate=False)
+    else:
+        occluder = ground
+    # Only marked ground surfaces may use this small registration tolerance.
+    ground_visible = np.isfinite(ground)
+    if occluder is not None and occluder is not ground:
+        ground_visible &= ground <= occluder + np.float32(.15)
+
+    rgba = np.zeros((H, W, 4), dtype=np.uint8)
+    color = QColor(getattr(self, '_dem_color', QColor(255, 255, 0, 160)))
+    rgba_color = (color.red(), color.green(), color.blue(), color.alpha())
+    if relief_mode == 'opaque':
+        rgba[ground_visible] = (*rgba_color[:3], 255)
+
+    if raster_drape_active and xhit is not None:
+        layers = list(self._selected_drape_layers())
+        extent = self._drape_texture_extent(layers, cam_crs, cam_pt, maxdist) if layers else None
+        if extent is not None and not extent.isEmpty():
+            texture = self._render_combined_raster_texture(
+                layers, cam_crs, extent, width, height, render_quality=render_quality)
+            texture_rgba = _qimage_rgba_owned_array(texture)
+            if texture_rgba is not None:
+                drape = sample_texture_on_hits(
+                    texture_rgba, cam_xy, xhit, yhit,
+                    (extent.xMinimum(), extent.yMinimum(), extent.xMaximum(), extent.yMaximum()),
+                    visible=ground_visible)
+                over_rgba(rgba, drape)
+
+    wrap = bool(is360 and str(proj).upper() != 'PINHOLE')
+    if relief_mode == 'wireframe' and xhit is not None:
+        wire = terrain_grid(ground, xhit, yhit, cam_xy,
+                            self.spin_dem_step.value(), HFOV, VFOV, rgba_color,
+                            self.spin_dem_width.value(), self.cb_wire_dashed.isChecked(), wrap)
+        wire[~ground_visible, 3] = 0
+        over_rgba(rgba, wire)
+    elif relief_mode in ('skyline', 'edges'):
+        trace = terrain_outline(
+            ground, relief_mode == 'edges', self.d_ridge_prom.value(), self.spin_dem_width.value(),
+            self.cb_sky_dashed.isChecked(), wrap, math.radians(max(HFOV / W, VFOV / H)))
+        rgba[trace & ground_visible] = rgba_color
+
+    if depth_enabled and occluder is not None:
+        depth = np.minimum(ground, occluder) if occluder is not ground else ground.copy()
+    else:
+        depth = np.full((H, W), np.inf, dtype=np.float32)
+    return dict(rgba=rgba, depth=depth, scale=scale, width=W, height=H,
+                xhit=xhit, yhit=yhit, ground_visible=ground_visible, cam_xy=cam_xy)
+
+
+def _paint_ground_polygon_on_scene(rgba, depth, scene, descriptor):
+
+
+
+    if scene is None or rgba is None or depth is None:
+        return None
+    xhit=scene.get('xhit'); yhit=scene.get('yhit')
+    if not (isinstance(xhit,np.ndarray) and isinstance(yhit,np.ndarray)
+            and xhit.shape==depth.shape and yhit.shape==depth.shape):
+        return None
+    rings=descriptor.get('rings') or []
+    rings=[np.asarray(r,dtype=np.float64) for r in rings]
+    rings=[r for r in rings if r.ndim==2 and r.shape[0]>=3 and r.shape[1]>=2]
+    if not rings:
+        return None
+    camxy=scene.get('cam_xy') or (0.0,0.0)
+    spec=descriptor.get('fill_spec') or {'kind':'simple','color':QColor(0,255,0,180)}
+    sh,sw=depth.shape
+    preserve=np.zeros((sh,sw),dtype=np.bool_)
+    for y0 in range(0,sh,128):
+        y1=min(sh,y0+128)
+        x=xhit[y0:y1]; y=yhit[y0:y1]
+        valid=scene['ground_visible'][y0:y1] & np.isfinite(x) & np.isfinite(y)
+        if not np.any(valid):continue
+
+
+        wx=float(camxy[0])+x.astype(np.float64)
+        wy=float(camxy[1])+y.astype(np.float64)
+        inside=np.zeros(valid.shape,dtype=np.bool_)
+        for ring in rings:
+            inside |= _point_in_ring_mask_4208(wx,wy,ring)
+        mask=valid&inside
+        if not np.any(mask):continue
+        xs=np.arange(sw,dtype=np.float32)[None,:]+np.float32(0.5)
+        ys=np.arange(y0,y1,dtype=np.float32)[:,None]+np.float32(0.5)
+        XX=np.broadcast_to(xs,mask.shape)
+        YY=np.broadcast_to(ys,mask.shape)
+        cols=_sample_rgba_from_fill_spec(spec,XX,YY,(0.,float(sw),0.,float(sh)))
+        mask &= cols[:,:,3] >= max(1,int(spec.get('depth_alpha_threshold',1) or 1))
+        if not np.any(mask):continue
+        sl=rgba[y0:y1]
+
+
+        _blend_depth_fragments(sl, mask, cols)
+        preserve[y0:y1][mask]=True
+    return preserve
+
+
 def _render_vector_layers_fast(self, painter, cam_pt, cam_z, cam_crs, proj, width, height,
                                yaw_eff, pitch, roll, HFOV, VFOV, is360, maxdist,
                                z_sampler, labels_hidden, height_field, h_default, transparent_objects=False,
-                               terrain_horizon=None, terrain_eps=0.0):
+                               terrain_horizon=None, terrain_eps=0.0, geometry_ground_sampler=None,
+                               scene_seed=None):
     render_quality = getattr(self, '_current_render_quality', 'high')
     fast_preview = bool(getattr(self, 'cb_lowlat', None) and self.cb_lowlat.isChecked()) or (render_quality == 'low')
     ctx = build_camera_context(cam_pt, cam_z, proj, width, height, yaw_eff, pitch, roll, HFOV, VFOV, is360)
     terrain_test = None
-    if terrain_horizon is not None and str(proj).upper() == 'PINHOLE':
+    if terrain_horizon is not None and scene_seed is None and str(proj).upper() == 'PINHOLE':
         _prepare_pinhole_screen_metrics(ctx)
 
         def _terrain_test(x, y, d):
@@ -7283,8 +7809,10 @@ def _render_vector_layers_fast(self, painter, cam_pt, cam_z, cam_crs, proj, widt
     use_object_zbuffer = (str(proj).upper() == 'PINHOLE') and (not panoramic_overlay_mode)
     face_primitives = []
     deferred_edges = []
+    ground_edges = []
     deferred_points = []
     deferred_labels = []
+    deferred_ground_polygons = []
 
     if not hasattr(self, '_budget_snapshots'):
         self._budget_snapshots = []
@@ -7313,7 +7841,8 @@ def _render_vector_layers_fast(self, painter, cam_pt, cam_z, cam_crs, proj, widt
 
         cached = _get_layer_geometry_cache(
             self, lyr, cam_crs, fast_preview, maxdist=effective_maxdist, yaw_deg=yaw_eff, hfov_deg=HFOV,
-            projection=proj, is360=is360, render_quality=render_quality, simplify_geometry=decision.simplify_geometry,
+            projection=proj, is360=is360, render_quality=render_quality,
+            simplify_geometry=(decision.simplify_geometry and not _qgis_style_uses_absolute_geometry(sty)),
             cam_pt=cam_pt, sty=sty
         )
         gtype = cached['gtype']
@@ -7332,22 +7861,19 @@ def _render_vector_layers_fast(self, painter, cam_pt, cam_z, cam_crs, proj, widt
             parts = item['parts']
 
             sty_eff = _feature_local_style(self, sty, feat)
+            if sty_eff is None:
+                continue
             pen = _make_pen_for_style(sty_eff.color, getattr(sty_eff, 'width', 0.0), (width/4000.0 if width < 4000 else width/6000.0), getattr(sty_eff, 'pen_style', QC.Qt_PenStyle_SolidLine), _style_opacity_factor(sty_eff), getattr(sty_eff, 'qgis_dash_pattern', None))
             font = QFont(font_base)
             font.setPointSize(max(6, int(getattr(sty_eff, 'label_size', sty.label_size) * max(0.5, width/4000.0))))
-            draw_2p5d = global_draw_2p5d and bool(getattr(sty_eff, 'enable_25d', True))
-            sty_height_field = getattr(sty_eff, 'height_field_override', '') or height_field
-            sty_h_default = getattr(sty_eff, 'default_height_override', None)
-            if sty_h_default is None:
-                sty_h_default = h_default
-            h = None
-            if sty_height_field and (sty_height_field in feat.fields().names()):
-                try:
-                    h = float(feat[sty_height_field])
-                except Exception:
-                    h = None
-            if h is None:
-                h = sty_h_default
+            _z_mode = str(getattr(sty_eff, 'altitude_mode', 'terrain') or 'terrain')
+            draw_2p5d = (global_draw_2p5d or _z_mode != 'terrain' or
+                              (getattr(sty_eff,'geometry_source','custom') == 'qgis' and
+                               getattr(sty_eff,'extrusion_mode','none') != 'none')) and bool(getattr(sty_eff, 'enable_25d', True))
+            h, _height_status, _height_attr = resolve_height(
+                feat, sty_eff, height_field, h_default)
+            if _height_status in ('missing', 'invalid'):
+                _warn_height_fallback(self, lyr, _height_attr, _height_status, h)
             anchor_uv_global = None
             text_global = None
             if sty_eff.show_labels and not layer_labels_hidden:
@@ -7407,13 +7933,25 @@ def _render_vector_layers_fast(self, painter, cam_pt, cam_z, cam_crs, proj, widt
                 except Exception as _qcv_exc:
                     _qcv_suppress(_qcv_exc, "core/_render_ops.py:6324")
 
+
+            _profile_sampler = geometry_ground_sampler if _z_mode != 'terrain' else z_sampler
+            if _z_mode == 'terrain' and getattr(sty_eff, 'geometry_source', '') == 'qgis':
+                _profile_sampler = z_sampler or geometry_ground_sampler
             if gtype == QC.QgsWkbTypes_GeometryType_PointGeometry:
-                for arr in parts:
-                    ground_z = _sample_z_array(z_sampler, arr)
-                    uv_base, depth_base = _project_uv_depth_batch(ctx, arr, ground_z, dist_max=effective_maxdist)
+                for _part_idx, arr in enumerate(parts):
+                    from ._geometry3d import feature_z_values
+                    try:
+                        base_z_arr, top_z_arr = _feature_3d_profiles(
+                            self, arr, _profile_sampler, sty_eff, feat,
+                            feature_z_values(item.get('z_parts'), _part_idx), h,
+                            enable_extrusion=draw_2p5d, kind='point')
+                    except ValueError as exc:
+                        qcv_log(f'{lyr.name()} | FID {feat.id()} : projection 3D ignorée : {exc}', '3D/Z', 'WARNING')
+                        continue
+                    uv_base, depth_base = _project_uv_depth_batch(ctx, arr, base_z_arr, dist_max=effective_maxdist)
                     uv_top = None; depth_top = None
-                    if draw_2p5d and h > 0:
-                        uv_top, depth_top = _project_uv_depth_batch(ctx, arr, ground_z + float(h), dist_max=effective_maxdist)
+                    if top_z_arr is not None:
+                        uv_top, depth_top = _project_uv_depth_batch(ctx, arr, top_z_arr, dist_max=effective_maxdist)
                     deferred_points.append((pen, uv_base, depth_base, uv_top, depth_top))
                     label_anchor = anchor_uv_global
                     if label_anchor is None:
@@ -7427,31 +7965,45 @@ def _render_vector_layers_fast(self, painter, cam_pt, cam_z, cam_crs, proj, widt
                     if sty_eff.show_labels and (not layer_labels_hidden) and text_global and label_anchor:
                         deferred_labels.append((font, text_global, label_anchor, sty_eff))
             else:
-                for arr in parts:
+                for _part_idx, arr in enumerate(parts):
                     arr_draw = np.asarray(arr, dtype=np.float64)
-                    ground_z = _sample_z_array(z_sampler, arr_draw)
-                    if panoramic_overlay_mode and arr_draw.shape[0] >= 2:
+                    if panoramic_overlay_mode and _z_mode == 'terrain' and arr_draw.shape[0] >= 2:
                         try:
-                            arr_draw, ground_z = _densify_path_for_projection(
+                            ground_z = _sample_z_array(z_sampler, arr_draw)
+                            arr_draw, _ = _densify_path_for_projection(
                                 ctx, arr_draw, ground_z, dist_max=effective_maxdist,
                                 closed=(gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry), render_quality=render_quality
                             )
                         except Exception:
                             arr_draw = np.asarray(arr, dtype=np.float64)
-                            ground_z = _sample_z_array(z_sampler, arr_draw)
-                    force_horizontal_obj = bool(draw_2p5d and force_horizontal_25d and gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry)
-                    base_z_arr, _base_z_mean, _raw_ground_z = _effective_base_z_array(
-                        self, arr_draw, z_sampler,
-                        geometry_kind=('polygon' if gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry else 'line'),
-                        force_horizontal=(True if gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry else False)
-                    )
+                    from ._geometry3d import feature_z_values
+                    try:
+                        base_z_arr, top_z_arr = _feature_3d_profiles(
+                            self, arr_draw, _profile_sampler, sty_eff, feat,
+                            feature_z_values(item.get('z_parts'), _part_idx), h,
+                            enable_extrusion=draw_2p5d,
+                            kind=('polygon' if gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry else 'line'))
+                    except ValueError as exc:
+                        qcv_log(f'{lyr.name()} | FID {feat.id()} : projection 3D ignorée : {exc}', '3D/Z', 'WARNING')
+                        continue
                     uv_base, depth_base = _project_uv_depth_batch(ctx, arr_draw, base_z_arr, dist_max=effective_maxdist)
                     uv_top = None; depth_top = None
-                    if draw_2p5d and h > 0:
-                        uv_top, depth_top = _project_uv_depth_batch(ctx, arr_draw, base_z_arr + float(h), dist_max=effective_maxdist)
+                    if top_z_arr is not None:
+                        uv_top, depth_top = _project_uv_depth_batch(ctx, arr_draw, top_z_arr, dist_max=effective_maxdist)
 
                     if gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry and use_object_zbuffer:
-                        _append_polygon_faces_for_zbuffer(face_primitives, sty_eff, uv_base, depth_base, uv_top=uv_top, depth_top=depth_top, transparent_objects=transparent_objects, wrap_width=(float(width) if bool(is360 and str(proj).upper() in ('EQUIRECT', 'EQUIRECTANGULAR', 'CYLINDRICAL')) else None))
+                        _ground_draped = bool(scene_seed is not None and _z_mode == 'terrain'
+                                            and uv_top is None
+                                            and bool(getattr(sty_eff,'fill_polygons',True))
+                                            and str(getattr(sty_eff,'geometry_source','custom'))!='qgis')
+                        if _ground_draped:
+                            deferred_ground_polygons.append({
+                                'rings':[np.asarray(arr_draw,dtype=np.float64).copy()],
+                                'fill_spec':_normalized_fill_spec_for_sty(
+                                    sty_eff,transparent_objects=transparent_objects),
+                            })
+                        else:
+                            _append_polygon_faces_for_zbuffer(face_primitives, sty_eff, uv_base, depth_base, uv_top=uv_top, depth_top=depth_top, transparent_objects=transparent_objects, wrap_width=(float(width) if bool(is360 and str(proj).upper() in ('EQUIRECT', 'EQUIRECTANGULAR', 'CYLINDRICAL')) else None))
                         if transparent_objects:
                             deferred_edges.append((pen, uv_base, depth_base))
                             if uv_top is not None:
@@ -7466,6 +8018,7 @@ def _render_vector_layers_fast(self, painter, cam_pt, cam_z, cam_crs, proj, widt
                             if uv_top is None:
                                 deferred_edges.append((pen, uv_base, depth_base))
                             else:
+                                deferred_edges.append((pen, uv_base, depth_base))
                                 top_corner_idx = _significant_ring_vertex_indices(arr_draw, closed=True, angle_tol_deg=2.0, min_seg_len=0.05)
                                 top_uv_sel, top_d_sel = _select_uv_depth_by_indices(uv_top, depth_top, top_corner_idx, closed=True)
                                 if top_uv_sel.shape[0] >= 2:
@@ -7487,6 +8040,9 @@ def _render_vector_layers_fast(self, painter, cam_pt, cam_z, cam_crs, proj, widt
                         if transparent_objects:
                             deferred_edges.append((pen, uv_base, depth_base))
                         deferred_edges.append((pen, uv_top, depth_top))
+                    elif gtype == QC.QgsWkbTypes_GeometryType_LineGeometry and use_object_zbuffer:
+                        strokes = ground_edges if _z_mode == 'terrain' and z_sampler is not None else deferred_edges
+                        strokes.append((pen, uv_base, depth_base))
                     else:
                         if gtype == QC.QgsWkbTypes_GeometryType_PolygonGeometry:
                             _draw_filled_projected_polygon(self, painter, sty_eff, uv_base, uv_top=uv_top, transparent_objects=transparent_objects)
@@ -7548,23 +8104,55 @@ def _render_vector_layers_fast(self, painter, cam_pt, cam_z, cam_crs, proj, widt
 
     depth_buf = None
     depth_scale = 1.0
-    if use_object_zbuffer and face_primitives:
-        depth_scale = _zbuffer_scale_for_preview(self, width, height)
-        has_schematic_texture = any(
-            bool((face.get('fill_spec') or {}).get('schematic_billboard_texture', False))
-            for face in face_primitives
+    if use_object_zbuffer and (face_primitives or deferred_edges or ground_edges or deferred_points or scene_seed is not None):
+        depth_scale = (float(scene_seed['scale']) if scene_seed is not None
+                       else _zbuffer_scale_for_preview(self, width, height))
+        if scene_seed is None:
+            has_schematic_texture = any(
+                bool((face.get('fill_spec') or {}).get('schematic_billboard_texture', False))
+                for face in face_primitives
+            )
+            if has_schematic_texture:
+                maxdim = max(int(width), int(height))
+                depth_scale = 1.0 if maxdim <= 2200 else max(float(depth_scale), 0.75)
+
+        if scene_seed is not None:
+            for desc in deferred_ground_polygons:
+                _paint_ground_polygon_on_scene(
+                    scene_seed['rgba'], scene_seed['depth'], scene_seed, desc)
+
+
+        face_rgba, depth_buf, depth_scale = _compose_panorama_faces_zbuffer_40191(
+            width, height, face_primitives, scale=depth_scale, owner=self,
+            rgba_seed=(scene_seed['rgba'] if scene_seed is not None else None),
+            depth_seed=(scene_seed['depth'] if scene_seed is not None else None), perspective=True,
         )
-        if has_schematic_texture:
-            maxdim = max(int(width), int(height))
-            if maxdim <= 2200:
-                depth_scale = 1.0
-            else:
-                depth_scale = max(float(depth_scale), 0.75)
-        face_rgba, depth_buf, depth_scale = _compose_faces_zbuffer(width, height, face_primitives, scale=depth_scale)
-        if terrain_horizon is not None:
+        if terrain_horizon is not None and scene_seed is None:
             face_rgba = _mask_pinhole_zbuffer_by_horizon(face_rgba, depth_buf, depth_scale, ctx, terrain_horizon, terrain_eps)
+
+
+        _strokes=[(pen, uvs, ds, None, 0.0) for pen,uvs,ds in deferred_edges]
+        _strokes.extend((pen, uvs, ds, True, 0.0) for pen, uvs, ds in ground_edges)
+        for pen, uv_base, depth_base, uv_top, depth_top in deferred_points:
+            for idx in range(len(uv_base)):
+                if not (np.isfinite(uv_base[idx]).all() and np.isfinite(depth_base[idx]) and depth_base[idx] > 0):
+                    continue
+                u,v=map(float,uv_base[idx]); d=float(depth_base[idx]); radius=2.0
+                ring=np.array([(u+radius*math.cos(t*math.pi/8),v+radius*math.sin(t*math.pi/8))
+                               for t in range(17)], dtype=np.float64)
+                _strokes.append((pen,ring,np.full(17,d,dtype=np.float64),None,0.0))
+                if (uv_top is not None and idx<len(uv_top) and
+                        np.isfinite(uv_top[idx]).all() and np.isfinite(depth_top[idx]) and depth_top[idx]>0):
+                    _strokes.append((pen,np.asarray([uv_base[idx],uv_top[idx]],dtype=np.float64),
+                                     np.asarray([d,float(depth_top[idx])],dtype=np.float64),None,0.0))
+        if _strokes:
+            _compose_panorama_strokes_zbuffer(face_rgba, depth_buf, depth_scale, _strokes, perspective=True)
         face_img = _rgba_owned_array_to_qimage(face_rgba)
+        if face_img is None or face_img.isNull():
+            raise MemoryError('PINHOLE unified depth image could not be allocated')
         painter.drawImage(QRect(0, 0, int(width), int(height)), face_img)
+        deferred_points.clear()
+        deferred_edges.clear()
 
     for pen, uv_base, depth_base, uv_top, depth_top in deferred_points:
         painter.setPen(pen)
@@ -7619,20 +8207,10 @@ def export_overlay(self):
         _d = ""
     path, _ = QFileDialog.getSaveFileName(self, tr('Export transparent overlay-only PNG'), os.path.join(_d, "qcalview_overlay.png") if _d else "qcalview_overlay.png", tr("PNG (*.png)"))
     if not path: return
-    overlay = self._render_overlay(width=self.spin_w.value(), height=self.spin_h.value())
-    overlay_export = QImage(overlay)
-    qp = None
-    try:
-        qp = QPainter(overlay_export)
-        self._draw_monoplot_overlay(qp, overlay_export.width(), overlay_export.height(), apply_display_shift=True)
-        qp.end()
-    except Exception as _qcv_exc:
-        try:
-            if qp is not None:
-                qp.end()
-        except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_render_ops.py:7613")
-        _qcv_suppress(_qcv_exc, "core/_render_ops.py:export_overlay_monoplot")
+    from ._export_ops import _render_current_export_image
+    overlay_export = _render_current_export_image(self, mode='overlay')
+    if overlay_export is None or overlay_export.isNull():
+        return
     if not overlay_export.save(path, "PNG"):
         return
     try:
@@ -7671,6 +8249,43 @@ def _pick_dem_color(self):
                 self.render_preview()
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_render_ops.py:6584")
+
+def _occlusion_raster_token_4040(self):
+
+    separated = bool(getattr(self, 'cb_occ_separate', None) and self.cb_occ_separate.isChecked())
+    combo = (getattr(self, 'cmb_occ_dem', None) if separated else getattr(self, 'cmb_dem', None))
+    try:
+        raster = combo.currentLayer() if combo is not None else None
+        raster_token = (str(raster.id()), str(raster.source())) if raster is not None else ('','')
+    except Exception:
+        raster_token = ('','')
+    try: near_radius = round(float(self.d_occ_near_radius.value()), 2)
+    except Exception: near_radius = 0.0
+    try: near_step = round(float(self.d_occ_near_step.value()), 2)
+    except Exception: near_step = 1.0
+    return separated, raster_token, near_radius, near_step
+
+
+def _occlusion_distance_grid_4040(self, step, maxdist):
+
+    default = topo_build_radial_distances(step, maxdist)
+
+
+    if not bool(getattr(self,'cb_occ_separate',None) and self.cb_occ_separate.isChecked()):
+        return default
+    try:
+        near_radius = max(0.0, min(float(self.d_occ_near_radius.value()), float(maxdist)))
+        near_step = max(0.5, float(self.d_occ_near_step.value()))
+    except Exception:
+        return default
+    if near_radius < near_step * 2:
+        return default
+
+    dense = np.arange(near_step, near_radius + 0.25 * near_step, near_step, dtype=np.float64)
+    if dense.size > 3500:
+        dense = dense[:3500]
+    return np.unique(np.concatenate((dense, default, [near_radius]))).astype(np.float64)
+
 
 def _build_horizon_cache(self, *args, **kwargs):
 
@@ -7778,10 +8393,12 @@ def _build_horizon_cache(self, *args, **kwargs):
     cx, cy = float(cam_pt.x()), float(cam_pt.y())
     maxdist = float(maxdist or 20000.0)
     az_step = max(0.05, float(az_step))
-    rad_step = max(0.5, float(rad_step))
-    half = (180.0 if is360 else float(HFOV) * 0.5)
-    az0, az1 = float(yaw) - half, float(yaw) + half
-    n_bins = max(36, int(math.ceil((az1 - az0) / az_step)))
+    rad_step = max(1.0, float(rad_step))
+
+
+    az_step = max(0.20, float(az_step))
+    az0, az1 = -180.0, 180.0
+    n_bins = int(math.ceil(360.0 / az_step)) + 1
     az_bins = np.linspace(az0, az1, n_bins, endpoint=True).astype(np.float32)
     el_bins = np.full_like(az_bins, -1e9, dtype=np.float32)
     uv_bins = np.full((n_bins, 2), np.nan, dtype=np.float32)
@@ -7790,13 +8407,15 @@ def _build_horizon_cache(self, *args, **kwargs):
     R_earth = float(getattr(self, 'd_earth_radius_km', None).value() * 1000.0) if hasattr(self, 'd_earth_radius_km') else 6370000.0
     R_eff = (R_earth / (1.0 - float(k_ref))) if curvature_enabled else float('inf')
 
-    d_values = topo_build_radial_distances(rad_step, maxdist)
+    d_values = _occlusion_distance_grid_4040(self, rad_step, maxdist)
     if d_values.size == 0:
         d_values = np.asarray([maxdist], dtype=np.float64)
     d_values = np.asarray(d_values, dtype=np.float64)
     n_dist = int(d_values.size)
     try:
-        _dem = self.cmb_dem.currentLayer() if hasattr(self, 'cmb_dem') else None
+        _separated = bool(getattr(self,'cb_occ_separate',None) and self.cb_occ_separate.isChecked())
+        _source_combo = getattr(self,'cmb_occ_dem',None) if _separated else getattr(self,'cmb_dem',None)
+        _dem = _source_combo.currentLayer() if _source_combo is not None else None
         _dem_token = (
             str(_dem.id()) if _dem is not None else '',
             str(_dem.source()) if _dem is not None else '',
@@ -7809,7 +8428,7 @@ def _build_horizon_cache(self, *args, **kwargs):
     except Exception:
         _cam_crs_key = ''
     _terrain_sample_key = (
-        _dem_token, _cam_crs_key,
+        _dem_token, _cam_crs_key, _occlusion_raster_token_4040(self),
         round(cx, 3), round(cy, 3),
         round(float(az0), 5), round(float(az1), 5), int(n_bins),
         round(float(maxdist), 3), round(float(az_step), 5), round(float(rad_step), 5), int(n_dist),
@@ -7863,7 +8482,6 @@ def _build_horizon_cache(self, *args, **kwargs):
         self._horizon_dem_sample_cache = {'key': _terrain_sample_key, 'z_raw': z_raw}
 
 
-
     if math.isfinite(R_eff):
         _drop = (d_values * d_values) / (2.0 * float(R_eff))
         z_corr = z_raw.astype(np.float64) - _drop.reshape(1, -1)
@@ -7878,7 +8496,6 @@ def _build_horizon_cache(self, *args, **kwargs):
     _best_j = (n_dist - 1 - np.argmax(el_profile[:, ::-1], axis=1)).astype(np.int64, copy=False)
     _rows = np.arange(n_bins, dtype=np.int64)
     el_bins[:] = el_profile[_rows, _best_j]
-
 
 
     _best_d = d_values[_best_j]
@@ -7899,7 +8516,13 @@ def _build_horizon_cache(self, *args, **kwargs):
         _good_uv = np.isfinite(_uv_all[:, 0]) & np.isfinite(_uv_all[:, 1])
         uv_bins[_good_uv, 0] = _uv_all[_good_uv, 0].astype(np.float32, copy=False)
         uv_bins[_good_uv, 1] = _uv_all[_good_uv, 1].astype(np.float32, copy=False)
-        poly = [(float(u), float(v)) for u, v in _uv_all[_good_uv]]
+
+
+        _good_uv &= (_uv_all[:, 0] >= -0.5) & (_uv_all[:, 0] <= width + 0.5)
+        _screen_uv = np.full_like(_uv_all, np.nan)
+        _screen_uv[_good_uv] = _uv_all[_good_uv]
+        poly = [(float(u), float(v)) if np.isfinite(u) and np.isfinite(v) else None
+                for u, v in _screen_uv]
 
     earth_radius_m = float(getattr(self, 'd_earth_radius_km', None).value() * 1000.0) if hasattr(self, 'd_earth_radius_km') else 6370000.0
     view_key = (
@@ -7909,11 +8532,13 @@ def _build_horizon_cache(self, *args, **kwargs):
         round(float(HFOV), 6), round(float(VFOV), 6), bool(is360),
         round(maxdist, 3), round(az_step, 4), round(rad_step, 4),
         bool(curvature_enabled), round(float(earth_radius_m), 3),
+        _occlusion_raster_token_4040(self),
     )
     occ_key = (
         round(cx, 3), round(cy, 3), round(float(cam_z), 3),
         round(maxdist, 3), round(az_step, 4), round(rad_step, 4),
         bool(curvature_enabled), round(float(earth_radius_m), 3),
+        _occlusion_raster_token_4040(self),
     )
 
     self._horizon = {
@@ -8108,7 +8733,7 @@ def _draw_dem_opaque(self, painter, cam_pt, cam_z, cam_crs, proj, width, height,
         xc = np.sin(alpha_img)
         yc = np.cos(alpha_img)
         zc = np.tan(beta_img)
-    else:  
+    else:
         if bool(is360):
             alpha_img = (U / float(width)) * (2.0 * math.pi) - math.pi
             beta_img = (0.5 * math.pi) - (V / float(height)) * math.pi
@@ -8183,59 +8808,103 @@ def _draw_dem_opaque(self, painter, cam_pt, cam_z, cam_crs, proj, width, height,
             self._safe_line(painter, (float(a[0]), float(a[1])), (float(b[0]), float(b[1])))
 
 
-
-
 def _draw_dem_wireframe(self, painter, cam_pt, cam_z, cam_crs, proj, width, height, yaw, pitch, roll, HFOV, VFOV, is360, maxdist, z_sampler, eps=0.2):
-    base_spacing = float(self.spin_dem_step.value()) if hasattr(self, 'spin_dem_step') else 50.0
-    if str(proj or '').strip().upper() in ('EQUIRECT', 'EQUIRECTANGULAR', 'CYLINDRICAL'):
+
+
+
+    from ._wireframe_screen import render_wireframe_rgba, fast_raster_sampler
+    import time as _time
+    try:
+        requested_step = max(0.5, float(self.spin_dem_step.value())) if hasattr(self, 'spin_dem_step') else 50.0
+        distance = float(maxdist or 20000.0)
+        W = int(width); H = int(height)
+        if (not math.isfinite(requested_step) or not math.isfinite(distance)
+                or distance <= 0.0 or W <= 1 or H <= 1):
+            return
+        if cam_crs is not None and cam_crs.isGeographic():
+            qcv_log('Wireframe requires a projected metric CRS.', 'TERRAIN/WIREFRAME', 'WARNING')
+            return
+        c = QColor(getattr(self, '_dem_color', QColor(255, 255, 0, 160)))
+        color = (int(c.red()), int(c.green()), int(c.blue()), int(c.alpha()))
+        pen_width = int(self.spin_dem_width.value()) if hasattr(self, 'spin_dem_width') else 1
+        dashed = bool(self.cb_wire_dashed.isChecked()) if hasattr(self, 'cb_wire_dashed') else False
+        wire_mode = int(self.combo_wire_mode.currentData()) if hasattr(self, 'combo_wire_mode') else 0
+        rad_curvature = bool(self.cb_curvature.isChecked()) if hasattr(self, 'cb_curvature') else True
+        eradius = float(self.d_earth_radius_km.value()) * 1000.0 if hasattr(self, 'd_earth_radius_km') else 6370000.0
+        dem_layer = self.cmb_dem.currentLayer() if hasattr(self, 'cmb_dem') else None
+        dem_id = (dem_layer.id(), dem_layer.source()) if dem_layer is not None else ('', '')
+        if dem_layer is not None:
+            try:
+                _st = os.stat(str(dem_layer.source()).split('|', 1)[0])
+                dem_id = dem_id + (_st.st_mtime_ns, _st.st_size)
+            except (OSError, ValueError):
+                pass
+        key = (
+            dem_id, round(float(cam_pt.x()), 2), round(float(cam_pt.y()), 2),
+            round(float(cam_z), 2), str(cam_crs.authid()) if cam_crs is not None else '',
+            str(proj), W, H, round(float(yaw), 5),
+            round(float(pitch), 5), round(float(roll), 5),
+            round(float(HFOV), 5), round(float(VFOV), 5), bool(is360),
+            round(distance, 3), round(requested_step, 3), color,
+            pen_width, dashed, wire_mode, bool(rad_curvature), round(float(eradius), 3),
+        )
+        is_small = (W <= 1800 and H <= 1200 and W * H <= 1_700_000)
+        cached = getattr(self, '_qcv_wireframe_image_cache', None) if is_small else None
+        if isinstance(cached, dict) and cached.get('key') == key:
+            painter.drawImage(0, 0, cached['image'])
+            return
+        started = _time.monotonic()
+        fast_sampler = fast_raster_sampler(dem_layer, cam_crs, z_sampler)
+        painter.save()
+        painter.setRenderHint(QC.QPainter_RenderHint_SmoothPixmapTransform, True)
         try:
-            _guard_step = _active_panorama_guard(self).get('dem_step_min')
-            if _guard_step is not None:
-                base_spacing = max(base_spacing, float(_guard_step))
-        except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_render_ops.py:7123")
+            def _render_chunk(offset_x, offset_y, tw, th, profile_cache=None):
+                rgba = render_wireframe_rgba(
+                    cam_xy=(float(cam_pt.x()), float(cam_pt.y())), cam_z=float(cam_z),
+                    proj=str(proj), width=tw, height=th, yaw=float(yaw),
+                    pitch=float(pitch), roll=float(roll), hfov=float(HFOV),
+                    vfov=float(VFOV), is360=bool(is360), maxdist=distance,
+                    detail_step=requested_step, sampler=fast_sampler, color=color,
+                    curvature_enabled=rad_curvature, earth_radius=eradius,
+                    refraction=0.0, pen_width=pen_width, dashed=dashed,
+                    wire_mode=wire_mode, full_width=W, full_height=H,
+                    offset_x=offset_x, offset_y=offset_y,
+                    profile_cache=profile_cache,
+                )
+                return QImage(rgba.data, tw, th, 4 * tw, QC.QImage_Format_Format_RGBA8888).copy()
 
-    if float(maxdist or 0.0) > 10000.0:
-        far_factor = min(3.0, 1.0 + ((float(maxdist) - 10000.0) / 15000.0))
-        base_spacing *= far_factor
-    D_adapt = getattr(self, 'd_adapt_D', None)
-    D_adapt_val = float(D_adapt.value()) if D_adapt is not None else (100.0 * base_spacing)
-    if float(maxdist or 0.0) > 10000.0:
-        D_adapt_val *= min(4.0, 1.0 + ((float(maxdist) - 10000.0) / 10000.0))
-    curvature_enabled = bool(getattr(self, 'cb_curvature', None).isChecked()) if hasattr(self, 'cb_curvature') else True
-    k_ref = 0.0
+            if is_small:
+                img = _render_chunk(0, 0, W, H)
+                self._qcv_wireframe_image_cache = {'key': key, 'image': img}
+                painter.drawImage(0, 0, img)
+            else:
 
-    vis_test = None
-    wire_mode = int(self.combo_wire_mode.currentData()) if hasattr(self, 'combo_wire_mode') and self.combo_wire_mode.currentData() is not None else (int(self.combo_wire_mode.currentIndex()) if hasattr(self, 'combo_wire_mode') else 2)
-    horizon_data = (getattr(self, '_horizon', None) if wire_mode != 0 else None)
-    if wire_mode == 2 and not horizon_data:
-        return
-    segs = topo_draw_dem_wireframe(
-        cam_xy=(cam_pt.x(), cam_pt.y()), cam_z=float(cam_z),
-        projector=project_point,
-        proj_name=proj, width=int(width), height=int(height),
-        yaw=float(yaw), pitch=float(pitch), roll=float(roll),
-        HFOV=float(HFOV), VFOV=float(VFOV), is360=bool(is360),
-        maxdist=float(maxdist or 20000.0),
-        z_sampler=z_sampler,
-        base_spacing=base_spacing, D_adapt=D_adapt_val,
-        visibility_test=vis_test,
-        wire_mode=wire_mode,
-        horizon_data=horizon_data, visibility_eps_deg=float(eps),
-        curvature_enabled=curvature_enabled, R_earth=float(getattr(self, 'd_earth_radius_km', None).value() * 1000.0) if hasattr(self, 'd_earth_radius_km') else 6370000.0, k_refraction=k_ref
-    )
-    color = QColor(getattr(self, "_dem_color", QColor(255,255,0,160)))
-    pen = QPen(color)
-    pen.setWidth(int(self.spin_dem_width.value()) if hasattr(self, 'spin_dem_width') else 1)
-    if hasattr(self, 'cb_wire_dashed') and self.cb_wire_dashed.isChecked():
-        pen.setStyle(QC.Qt_PenStyle_DashLine)
-    painter.setPen(pen)
 
-    for (a, b) in segs:
-        self._safe_line(painter, a, b)
+                from collections import OrderedDict
+                for x0 in range(0, W, 800):
+
+
+                    sector_profiles = OrderedDict()
+                    for y0 in range(0, H, 480):
+                        tw = min(800, W - x0); th = min(480, H - y0)
+                        painter.drawImage(x0, y0, _render_chunk(
+                            x0, y0, tw, th, profile_cache=sector_profiles))
+        finally:
+            painter.restore()
+            if fast_sampler is not z_sampler:
+                fast_sampler.close()
+        elapsed = _time.monotonic() - started
+        if elapsed > 2.0:
+            qcv_log(f'Wireframe {W}x{H}, {requested_step:g} m, '
+                    f'{distance/1000:g} km, {elapsed:.1f}s; tile-bounded DEM raycast.',
+                    'TERRAIN/WIREFRAME', 'INFO')
+    except Exception as exc:
+
+        qcv_log(f'Wireframe stopped safely: {exc}', 'TERRAIN/WIREFRAME', 'WARNING')
+
 
 def _draw_skyline(self, painter, cam_pt, cam_z, cam_crs, proj, width, height, yaw, pitch, roll, HFOV, VFOV, is360, maxdist):
-    _az_step_eff = float(self.d_az_step.value())
+    _az_step_eff = max(0.20, float(self.d_az_step.value()))
     _rad_step_eff = float(self.d_rad_step.value())
     if str(proj or '').strip().upper() in ('EQUIRECT', 'EQUIRECTANGULAR', 'CYLINDRICAL'):
         try:
@@ -8244,16 +8913,10 @@ def _draw_skyline(self, painter, cam_pt, cam_z, cam_crs, proj, width, height, ya
                 _rad_step_eff = max(_rad_step_eff, float(_guard_rad))
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_render_ops.py:7180")
-    params = (
-        round(float(cam_pt.x()), 3), round(float(cam_pt.y()), 3), round(float(cam_z), 3),
-        str(proj), int(width), int(height),
-        round(float(yaw), 6), round(float(pitch), 6), round(float(roll), 6),
-        round(float(HFOV), 6), round(float(VFOV), 6), bool(is360),
-        round(float(maxdist or 20000.0), 3),
-        round(float(_az_step_eff), 4), round(float(_rad_step_eff), 4),
-    )
+
+
     existing = getattr(self, "_horizon", None) or {}
-    if existing.get("view_key") != params:
+    if not existing:
         _build_horizon_cache(
             self, cam_pt=cam_pt, cam_z=cam_z, cam_crs=cam_crs, proj=proj,
             width=width, height=height, yaw=yaw, pitch=pitch, roll=roll,
@@ -8272,16 +8935,21 @@ def _draw_skyline(self, painter, cam_pt, cam_z, cam_crs, proj, width, height, ya
         pen.setStyle(QC.Qt_PenStyle_DashLine)
     painter.setPen(pen)
 
-    poly = np.asarray([(float(a[0]), float(a[1])) for a in H.get("poly", []) if a is not None], dtype=np.float64)
-    if poly.shape[0] < 2:
+    _poly_list = H.get("poly", [])
+    if len(_poly_list) < 2:
         return
+
+
+    poly = np.asarray([(float(a[0]), float(a[1])) if a is not None else
+                       (float('nan'), float('nan')) for a in _poly_list], dtype=np.float64)
     wrap_width = float(width) if bool(is360 and str(proj).upper() in ('EQUIRECT', 'EQUIRECTANGULAR', 'CYLINDRICAL')) else None
-    runs = _iter_wrap_shifted_pts(poly, wrap_width) if wrap_width else (poly,)
-    for run in runs:
-        if run is None or len(run) < 2:
-            continue
-        for (a, b) in zip(run[:-1], run[1:]):
-            self._safe_line(painter, (float(a[0]), float(a[1])), (float(b[0]), float(b[1])))
+    for run in _uv_runs_array(poly, min_len=2):
+        shifted_runs = _iter_wrap_shifted_pts(run, wrap_width) if wrap_width else (run,)
+        for part in shifted_runs:
+            if part is None or len(part) < 2:
+                continue
+            for a, b in zip(part[:-1], part[1:]):
+                self._safe_line(painter, (float(a[0]), float(a[1])), (float(b[0]), float(b[1])))
 
 def _draw_dem_ridgelines(self, painter, cam_pt, cam_z, cam_crs, proj, width, height, yaw, pitch, roll, HFOV, VFOV, is360, maxdist, z_sampler, eps=0.2):
 
@@ -8303,7 +8971,7 @@ def _draw_dem_ridgelines(self, painter, cam_pt, cam_z, cam_crs, proj, width, hei
 
     ridge_gap = float(self.d_ridge_gap.value()) if hasattr(self, 'd_ridge_gap') else 250.0
     ridge_prom = float(self.d_ridge_prom.value()) if hasattr(self, 'd_ridge_prom') else 2.0
-    base_spacing = float(self.spin_dem_step.value()) if hasattr(self, 'spin_dem_step') else 25.0
+    base_spacing = float(self.spin_dem_step.value()) if hasattr(self, 'spin_dem_step') else 150.0
     if str(proj or '').strip().upper() in ('EQUIRECT', 'EQUIRECTANGULAR', 'CYLINDRICAL'):
         try:
             _guard_step = _active_panorama_guard(self).get('dem_step_min')

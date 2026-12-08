@@ -374,7 +374,7 @@ def calculate_hedge_occlusion_dialog(
             z_sampler, _ = dock._make_z_sampler(dem, cam_crs)
         cam_ground = float(z_sampler(cam_pt)) if z_sampler is not None else 0.0
         from ._vertical_reference import camera_z
-        cam_z = camera_z(cam_ground, dock.d_camheight.value(), dock.cb_alt_absolute.isChecked())
+        cam_z = camera_z(cam_ground, dock.d_camheight.value(), bool(dock.cb_alt_absolute.isChecked()))
     except Exception as e:
         QMessageBox.warning(dock, tr('Screening height'), tr(f"Unable to determine the current viewpoint: {e}"))
         return None

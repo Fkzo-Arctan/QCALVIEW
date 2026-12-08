@@ -94,7 +94,7 @@ def _monoplot_current_camera_context(self):
             cam_ground_z = 0.0
     z_sampler_active = z_sampler_view if curvature_enabled else z_sampler_raw
     from ._vertical_reference import camera_z
-    cam_z = camera_z(cam_ground_z, self.d_camheight.value(), self.cb_alt_absolute.isChecked())
+    cam_z = camera_z(cam_ground_z, self.d_camheight.value(), bool(getattr(self, 'cb_alt_absolute', None) and self.cb_alt_absolute.isChecked()))
     proj = str(self.cmb_proj.currentText()).strip().upper()
     is360 = bool(self._is360_mode()) if hasattr(self, '_is360_mode') else bool(self.cb_360.isChecked())
     yaw_eff = float(self.d_yaw.value()) + float(self.d_yaw_offset.value())
@@ -203,12 +203,9 @@ def _monoplot_angles_from_uv(self, u, v, ctx):
 
 
 def _monoplot_image_probe_info(self, u, v):
-    """Return the exact native image pixel and viewing angles under an image pick.
 
-    Monoplotting picks are snapped to the centre of a source pixel.  This keeps the
-    magnifier reticle, the displayed X/Y pixel values and the terrain ray consistent,
-    including when the full viewer itself is showing a reduced proxy.
-    """
+
+
     try:
         width = max(1, int(self.spin_w.value()))
         height = max(1, int(self.spin_h.value()))
@@ -717,13 +714,9 @@ def stop_monoplot_tools(self):
 
 
 def _draw_monoplot_overlay(self, painter, width, height, apply_display_shift=False):
-    """Draw monoplot markers into a raster target.
 
-    ``_monoplot_point_visibility`` returns coordinates in the unshifted projection
-    frame because the normal QCALVIEW overlay is shifted as a whole afterwards.
-    When markers are drawn directly into an already composed image (preview/export),
-    ``apply_display_shift`` applies that final display offset here instead.
-    """
+
+
     _monoplot_sync_from_layers(self)
     vis = _monoplot_rebuild_visible(self, width=width, height=height)
     if not vis:
@@ -770,14 +763,9 @@ def _draw_monoplot_overlay(self, painter, width, height, apply_display_shift=Fal
 
 
 def _monoplot_refresh_viewer_markers(self):
-    """Rebuild crisp viewer-only markers at the exact raster-overlay position.
 
-    The raster overlay is rendered at the current display quality
-    (25/50/100 %) and QCALVIEW then scales that pixmap to the viewer base image.
-    To preserve exact marker placement, markers are projected in that *same*
-    overlay coordinate system and only their final drawing is kept vectorial.
-    No monoplot geometry, terrain intersection or projection behaviour is changed.
-    """
+
+
     viewer = getattr(self, 'viewer', None)
     if viewer is None or not hasattr(viewer, 'clear_pick_markers') or not hasattr(viewer, 'add_pick_marker'):
         return
@@ -793,9 +781,8 @@ def _monoplot_refresh_viewer_markers(self):
             render_w = int(overlay_pm.width())
             render_h = int(overlay_pm.height())
         else:
-            # Safe fallback for a viewer opened before its first overlay refresh.
-            # Once update_overlay() runs, this function is called again using the
-            # real 25/50/100 % raster dimensions.
+
+
             render_w = max(1, int(base_pm.width()))
             render_h = max(1, int(base_pm.height()))
 
@@ -804,7 +791,7 @@ def _monoplot_refresh_viewer_markers(self):
         ctx = _monoplot_current_camera_context(self)
         is360 = bool(ctx and ctx.get('is360'))
 
-        # This is exactly the transform used by _ImageViewer.update_overlay().
+
         sx = float(base_pm.width()) / float(render_w)
         sy = float(base_pm.height()) / float(render_h)
 

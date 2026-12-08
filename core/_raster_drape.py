@@ -18,7 +18,7 @@ from qgis.core import (
 
 
 def raster_declared_as_elevation(layer):
-    """Return True when QGIS explicitly marks a raster as an elevation surface."""
+
     if not isinstance(layer, QgsRasterLayer):
         return False
     try:
@@ -32,42 +32,40 @@ def raster_declared_as_elevation(layer):
 
 
 def raster_looks_like_dem(layer):
-    """Accept any valid, georeferenced, single-band numeric raster as DEM/DSM.
 
-    Do not rely on QGIS' name/content heuristic: a constant elevation raster
-    (min == max) is just as valid as a varied terrain raster.
-    This is a *candidate* check; it cannot establish that pixel values are
-    elevations, so selecting the correct surface remains the user's choice.
-    """
+
+
     if not isinstance(layer, QgsRasterLayer):
         return False
     try:
         if not layer.isValid() or int(layer.bandCount()) != 1:
             return False
-        if not layer.crs().isValid():
-            return False
-        if int(layer.width()) <= 0 or int(layer.height()) <= 0:
-            return False
-        extent = layer.extent()
-        if extent is None or extent.isEmpty():
-            return False
         provider = layer.dataProvider()
-        if provider is None:
+        if provider is None or not provider.isValid():
             return False
-        data_type = provider.dataType(1)
-        # QGIS 3 and QGIS 4 use enum objects of slightly different types.
-        # Their symbolic name is enough to exclude image/complex/unknown bands,
-        # while retaining Byte, Int*, UInt*, Float32 and Float64.
-        type_name = str(getattr(data_type, 'name', data_type)).upper()
-        if any(token in type_name for token in ('ARGB', 'UNKNOWN', 'COMPLEX', 'CFLOAT', 'CINT')):
+        if not layer.crs().isValid() or layer.width() <= 0 or layer.height() <= 0:
             return False
-        return True
-    except Exception:
+        dtype = provider.dataType(1)
+
+
+        enum_name = str(getattr(dtype, 'name', dtype)).upper()
+        if any(v in enum_name for v in ('ARGB', 'COMPLEX', 'CINT', 'CFLOAT', 'UNKNOWN')):
+            return False
+        allowed = ('BYTE', 'UINT', 'INT8', 'INT16', 'INT32', 'INT64',
+                   'FLOAT16', 'FLOAT32', 'FLOAT64')
+        if any(n in enum_name for n in allowed):
+            return True
+        try:
+
+            return int(dtype) in (1, 2, 3, 4, 5, 6, 7, 14, 15, 16)
+        except (ValueError, TypeError):
+            return False
+    except (RuntimeError, AttributeError, TypeError):
         return False
 
 
 def refresh_dem_raster_filter(self, *_args):
-    """Offer numeric single-band georeferenced surfaces, regardless of their name."""
+
     combo = getattr(self, "cmb_dem", None)
     if combo is None:
         return
@@ -96,8 +94,8 @@ def refresh_dem_raster_filter(self, *_args):
             if show_all or current not in excluded:
                 combo.setLayer(current)
             else:
-                # Do not silently replace a previously selected non-DEM raster by
-                # another layer when the strict filter is re-enabled.
+
+
                 combo.setLayer(None)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_raster_drape.py:84")
@@ -105,17 +103,15 @@ def refresh_dem_raster_filter(self, *_args):
         if show_all:
             combo.setToolTip(tr('All QGIS/GDAL raster layers in the project are shown. Check that the selected layer actually contains elevations.'))
         else:
-            combo.setToolTip(tr('All valid georeferenced single-band numeric rasters are offered, including constant elevation rasters. Verify that values represent elevations.'))
+            combo.setToolTip(tr('Rasters numériques monobandes valides, y compris MNT plats et sans nom spécifique.'))
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_raster_drape.py:91")
 
 
 def raster_is_local(layer):
-    """Return True for local raster sources suitable for interactive draping.
 
-    WMS/WMTS/XYZ/WCS and URL-backed GDAL datasets are intentionally rejected:
-    a map-render job on these providers can block every QCALVIEW refresh on network I/O.
-    """
+
+
     if not isinstance(layer, QgsRasterLayer):
         return False
     try:
@@ -141,15 +137,13 @@ def raster_is_local(layer):
     )
     if any(tok in low for tok in remote_tokens):
         return False
-    # QGIS often stores local GDAL subdataset parameters after a pipe.  The source
-    # itself is enough to distinguish these from network providers.  Do not require
-    # os.path.exists() here because VRT/subdataset/temporary local sources may use
-    # provider-specific strings which are still fully local.
+
+
     return True
 
 
 def refresh_drape_raster_filter(self, *_args):
-    """Show only local raster layers in the single drape selector."""
+
     combo = getattr(self, "cmb_drape_raster", None)
     if combo is None:
         combo = getattr(self, "cmb_drape_raster_1", None)
@@ -185,7 +179,7 @@ def refresh_drape_raster_filter(self, *_args):
 
 
 def selected_drape_layers(self):
-    """Return the single valid local raster selected for terrain draping."""
+
     combo = getattr(self, "cmb_drape_raster", None)
     if combo is None:
         combo = getattr(self, "cmb_drape_raster_1", None)
@@ -239,7 +233,7 @@ def _disconnect_drape_watchers(self):
 
 
 def refresh_raster_drape_watchers(self):
-    """Refresh repaint/style listeners for the currently selected raster textures."""
+
     _disconnect_drape_watchers(self)
     conns = []
 
@@ -262,14 +256,10 @@ def refresh_raster_drape_watchers(self):
     self._raster_drape_connections = conns
 
 
-
 def _layer_tree_visibility_snapshot(layer):
-    """Capture checked state for a raster node and every parent group.
 
-    QGIS distinguishes a child's own checked state from its effective visibility:
-    a checked raster can still be hidden by an unchecked parent group.  QCALVIEW
-    may temporarily enable both, so both must be restored exactly.
-    """
+
+
     if layer is None:
         return []
     try:
@@ -306,7 +296,7 @@ def _refresh_qgis_canvas(self):
 
 
 def restore_drape_qgis_visibility(self, refresh=True):
-    """Restore the exact layer-tree state captured before QCALVIEW changed it."""
+
     snapshot = getattr(self, '_drape_qgis_visibility_snapshot', None)
     self._drape_qgis_visibility_snapshot = None
     self._drape_qgis_visibility_layer_id = None
@@ -314,15 +304,15 @@ def restore_drape_qgis_visibility(self, refresh=True):
         return False
 
     restored = False
-    # Child first, then its ancestors.  Parent state is therefore the final
-    # authority, matching the original QGIS tree exactly.
+
+
     for node, checked in snapshot:
         try:
             node.setItemVisibilityChecked(bool(checked))
             restored = True
         except Exception as _qcv_exc:
-            # The layer/group may have been removed from the project while the
-            # drape was active; restoration then simply skips that stale node.
+
+
             _qcv_suppress(_qcv_exc, "core/_raster_drape.py:304")
             continue
     if refresh and restored:
@@ -331,7 +321,7 @@ def restore_drape_qgis_visibility(self, refresh=True):
 
 
 def _activate_drape_qgis_visibility(self, layer):
-    """Temporarily make *layer* effectively visible, preserving its prior state."""
+
     if layer is None:
         restore_drape_qgis_visibility(self)
         return False
@@ -344,8 +334,8 @@ def _activate_drape_qgis_visibility(self, layer):
     snapshot = getattr(self, '_drape_qgis_visibility_snapshot', None)
 
     if active_id != layer_id or not snapshot:
-        # Switching raster: restore the previous raster/group chain before
-        # capturing the new raster's true initial state.
+
+
         restore_drape_qgis_visibility(self, refresh=False)
         snapshot = _layer_tree_visibility_snapshot(layer)
         if not snapshot:
@@ -368,12 +358,12 @@ def _activate_drape_qgis_visibility(self, layer):
 
 
 def ensure_layer_visible_in_qgis(self, layer):
-    """Compatibility wrapper for code paths that need managed raster visibility."""
+
     return _activate_drape_qgis_visibility(self, layer)
 
 
 def sync_drape_qgis_visibility(self):
-    """Synchronize the one draped raster with QGIS, restoring prior state as needed."""
+
     try:
         show_in_qgis = bool(
             getattr(self, 'cb_drape_show_in_qgis', None)
@@ -407,8 +397,7 @@ def sync_drape_qgis_visibility(self):
     if getattr(self, '_drape_qgis_visibility_layer_id', None) != desired_id:
         return _activate_drape_qgis_visibility(self, desired)
 
-    # Same raster: do not capture a new "initial" state.  Just make sure QCALVIEW's
-    # temporary visibility remains effective if this callback was triggered again.
+
     return _activate_drape_qgis_visibility(self, desired)
 
 
@@ -440,15 +429,15 @@ def _transformed_layer_extent(layer, destination_crs):
 
 
 def drape_texture_extent(self, layers, cam_crs, cam_pt, maxdist):
-    """Return a bounded texture/mesh extent in camera CRS."""
+
     if not layers:
         return None
     try:
         cx = float(cam_pt.x()); cy = float(cam_pt.y())
     except Exception:
         return None
-    # A 0 (infinite) QCALVIEW range cannot be used for a finite terrain texture.
-    # Cap only this drape surface to a practical 20 km radius.
+
+
     radius = float(maxdist) if maxdist is not None and float(maxdist) > 0.0 else 20000.0
     radius = max(50.0, min(radius, 50000.0))
     clip = QgsRectangle(cx - radius, cy - radius, cx + radius, cy + radius)
@@ -483,12 +472,12 @@ def _texture_size_for_extent(owner, extent, output_width, output_height, render_
     preview = bool(getattr(owner, "_memory_guard_in_preview", False))
     quality = str(render_quality or "high").lower()
     if preview:
-        # Interactive drape: the terrain mesh and z-buffer are already preview
-        # representations, so rendering a 2K QGIS texture on every new PDV is wasteful.
+
+
         longest = 640 if quality == "low" else 1024 if quality == "normal" else 1536
     else:
-        # Export: texture resolution follows useful output size, without allocating an
-        # unnecessarily huge square texture for very large panoramas.
+
+
         longest = max(1536, min(6144, int(max(output_width, output_height))))
     if aspect >= 1.0:
         w = int(longest)
@@ -517,7 +506,7 @@ def _layer_style_signature(layer):
 
 
 def render_combined_raster_texture(self, layers, cam_crs, extent, output_width, output_height, render_quality="high"):
-    """Render selected QGIS raster layers as one transparent RGBA texture."""
+
     if not layers or extent is None or extent.isEmpty():
         return None
     tex_w, tex_h = _texture_size_for_extent(self, extent, output_width, output_height, render_quality)

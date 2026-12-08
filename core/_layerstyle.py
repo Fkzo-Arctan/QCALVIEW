@@ -26,8 +26,8 @@ class LayerStyle:
         self.show_labels = True
         self.label_field = label_field
         self.label_size = label_size
-        self.label_offset = label_offset  
-        self.label_pos = "N"             
+        self.label_offset = label_offset
+        self.label_pos = "N"
         self.label_text_color = QColor(20,20,20,255)
         self.label_bg = False
         self.label_bg_color = QColor(255,255,255,220)
@@ -39,11 +39,18 @@ class LayerStyle:
         self.label_callout = False
         self.label_callout_color = QColor(0,0,0,180)
         self.label_callout_width = 1
-        self.label_anchor_mode = "AUTO"   
-        self.label_text = ""              
+        self.label_anchor_mode = "AUTO"
+        self.label_text = ""
         self.enable_25d = True
-        self.height_field_override = ""   
-        self.default_height_override = None 
+        self.height_field_override = ""
+        self.default_height_override = None
+
+        self.altitude_mode = 'terrain'
+        self.absolute_z_field = ''
+        self.extrusion_mode = 'up'
+
+
+        self.geometry_source = 'qgis'
         self.fill_polygons = True
         self.fill_color = QColor(color.red(), color.green(), color.blue(), 255)
         self.fill_walls = True

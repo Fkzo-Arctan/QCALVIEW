@@ -90,7 +90,6 @@ MOTIF_TAXONOMY = {
 }
 
 
-
 _SYMBOL_TAXONOMY_FALLBACK = {
     "tree_conifer_pine": ("vegetation", "conifers"),
     "tree_conifer_spruce": ("vegetation", "conifers"),
@@ -213,7 +212,6 @@ def _definition_matches(definition, type_code: str = "", family_code: str = "", 
     if type_code and dt != str(type_code):
         return False
     fam = str(family_code or "")
-
 
 
     if fam and fam != "all" and df not in (fam, "*"):

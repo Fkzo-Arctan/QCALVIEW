@@ -10,7 +10,7 @@ from typing import Dict, List
 
 try:
     from qgis.core import QgsMessageLog, Qgis
-except Exception:  
+except Exception:
     QgsMessageLog = None
     Qgis = None
 

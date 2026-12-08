@@ -3,6 +3,7 @@ from qgis.core import QgsProject, QgsRasterLayer
 from ._exceptions import qcv_suppress_exception as _qcv_suppress
 from ._i18n import tr
 from ._log import qcv_log
+from ._raster_drape import raster_looks_like_dem
 
 def terrain_layer_status(self):
 
@@ -55,6 +56,9 @@ def terrain_layer_status(self):
             return False, layer, "empty_raster"
     except Exception:
         return False, layer, "empty_raster"
+
+    if not raster_looks_like_dem(layer):
+        return False, layer, "non_numeric_single_band"
 
     return True, layer, ""
 

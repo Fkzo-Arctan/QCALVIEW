@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>QCVCollectionsDialog</class>
+ <widget class="QDialog" name="QCVCollectionsDialog">
+  <property name="geometry"><rect><x>0</x><y>0</y><width>730</width><height>440</height></rect></property>
+  <property name="windowTitle"><string>QCALVIEW — Bibliothèques de motifs</string></property>
+  <layout class="QVBoxLayout" name="collectionsMainLayout">
+   <item><widget class="QLabel" name="labelIntro"><property name="text"><string>Collections autonomes (arbres, silhouettes, croquis…). Les définitions et ressources SVG/PNG sont installées dans le profil QGIS. Aucun code Python n'est exécuté.</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+   <item><widget class="QTableWidget" name="collectionsTable">
+    <column><property name="text"><string>Collection</string></property></column>
+    <column><property name="text"><string>Version</string></property></column>
+    <column><property name="text"><string>Contenu</string></property></column>
+    <column><property name="text"><string>État</string></property></column>
+   </widget></item>
+   <item><layout class="QHBoxLayout" name="collectionsActionLayout">
+    <item><widget class="QPushButton" name="btnInstallCollection"><property name="text"><string>Installer un ZIP…</string></property></widget></item>
+    <item><widget class="QPushButton" name="btnToggleCollection"><property name="text"><string>Activer / Désactiver</string></property></widget></item>
+    <item><widget class="QPushButton" name="btnRemoveCollection"><property name="text"><string>Supprimer</string></property></widget></item>
+    <item><widget class="QPushButton" name="btnRefreshCollections"><property name="text"><string>Actualiser</string></property></widget></item>
+    <item><widget class="QPushButton" name="btnCloseCollections"><property name="text"><string>Fermer</string></property></widget></item>
+   </layout></item>
+   <item><widget class="QLabel" name="labelNotice"><property name="text"><string>Les identifiants sont propres à chaque collection. Les motifs absents sont ignorés sans bloquer l'ouverture des projets.</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+  </layout>
+ </widget>
+ <resources/><connections/>
+</ui>

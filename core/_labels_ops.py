@@ -35,7 +35,6 @@ def _label_offset_from_pos(self, pos, base_px=8):
     return dx, dy
 
 
-
 def _resolve_label_text(self, sty, feat):
     try:
         if bool(getattr(sty, 'use_qgis_labels', False)):

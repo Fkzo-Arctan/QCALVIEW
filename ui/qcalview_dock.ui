@@ -492,7 +492,7 @@ QToolButton { padding: 5px 8px; }</string>
                  <string>qcvPlaceholderHint</string>
                 </property>
                 <property name="text">
-                 <string>Qt Designer placeholder: Image / Viewpoint — application content injected by Python.</string>
+                 <string/>
                 </property>
                 <property name="wordWrap">
                  <bool>true</bool>
@@ -564,7 +564,7 @@ QToolButton { padding: 5px 8px; }</string>
                  <string>qcvPlaceholderHint</string>
                 </property>
                 <property name="text">
-                 <string>Qt Designer placeholder: Calibration — application content injected by Python.</string>
+                 <string/>
                 </property>
                 <property name="wordWrap">
                  <bool>true</bool>
@@ -636,7 +636,7 @@ QToolButton { padding: 5px 8px; }</string>
                  <string>qcvPlaceholderHint</string>
                 </property>
                 <property name="text">
-                 <string>Qt Designer placeholder: Terrain — application content injected by Python.</string>
+                 <string/>
                 </property>
                 <property name="wordWrap">
                  <bool>true</bool>
@@ -708,7 +708,7 @@ QToolButton { padding: 5px 8px; }</string>
                  <string>qcvPlaceholderHint</string>
                 </property>
                 <property name="text">
-                 <string>Qt Designer placeholder: Projected layers — application content injected by Python.</string>
+                 <string/>
                 </property>
                 <property name="wordWrap">
                  <bool>true</bool>
@@ -780,7 +780,7 @@ QToolButton { padding: 5px 8px; }</string>
                  <string>qcvPlaceholderHint</string>
                 </property>
                 <property name="text">
-                 <string>Qt Designer placeholder: Export — application content injected by Python.</string>
+                 <string/>
                 </property>
                 <property name="wordWrap">
                  <bool>true</bool>
@@ -801,7 +801,7 @@ QToolButton { padding: 5px 8px; }</string>
           <enum>QFrame::NoFrame</enum>
          </property>
          <attribute name="title">
-          <string>Experimental Tools</string>
+          <string>Modules</string>
          </attribute>
          <attribute name="icon">
           <iconset>
@@ -826,11 +826,42 @@ QToolButton { padding: 5px 8px; }</string>
             <number>8</number>
            </property>
            <item>
-            <widget class="QWidget" name="placeholder_experimental">
+            <widget class="QGroupBox" name="group_qcv_addons">
+             <property name="title"><string>Modules complémentaires</string></property>
+             <layout class="QVBoxLayout" name="addonsSectionLayout">
+              <item><widget class="QLabel" name="lblAddonsIntro">
+               <property name="text"><string>Modules installés : accès direct aux outils actifs.</string></property>
+               <property name="wordWrap"><bool>true</bool></property>
+              </widget></item>
+              <item><widget class="QWidget" name="qcvAddonLaunchers">
+               <layout class="QVBoxLayout" name="addonLaunchersLayout">
+                <property name="leftMargin"><number>0</number></property>
+                <property name="topMargin"><number>0</number></property>
+                <property name="rightMargin"><number>0</number></property>
+                <property name="bottomMargin"><number>0</number></property>
+                <property name="spacing"><number>5</number></property>
+               </layout>
+              </widget></item>
+              <item><widget class="QPushButton" name="btn_manage_addons">
+               <property name="text"><string>Gérer les modules QCALVIEW…</string></property>
+              </widget></item>
+              <item><widget class="QPushButton" name="btnManageCollections">
+               <property name="text"><string>Bibliothèques de motifs…</string></property>
+               <property name="toolTip"><string>Installer et gérer des collections indépendantes de silhouettes, arbres et croquis.</string></property>
+              </widget></item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+            <widget class="QGroupBox" name="qcvCoreToolsGroup">
+             <property name="title"><string>Fonctions intégrées au cœur</string></property>
+             <layout class="QVBoxLayout" name="qcvCoreToolsLayout">
+              <item>
+               <widget class="QWidget" name="placeholder_modules">
              <property name="minimumHeight">
               <number>28</number>
              </property>
-             <layout class="QVBoxLayout" name="placeholder_experimental_layout">
+             <layout class="QVBoxLayout" name="placeholder_modules_layout">
               <property name="leftMargin">
                <number>0</number>
               </property>
@@ -847,16 +878,19 @@ QToolButton { padding: 5px 8px; }</string>
                <number>8</number>
               </property>
               <item>
-               <widget class="QLabel" name="placeholder_experimental_hint">
+               <widget class="QLabel" name="placeholder_modules_hint">
                 <property name="objectName">
                  <string>qcvPlaceholderHint</string>
                 </property>
                 <property name="text">
-                 <string>Qt Designer placeholder: Experimental tools — application content injected by Python.</string>
+                 <string>Fonctions intégrées au cœur : monoplotting, guides et numérisation photographique.</string>
                 </property>
                 <property name="wordWrap">
                  <bool>true</bool>
                 </property>
+               </widget>
+              </item>
+             </layout>
                </widget>
               </item>
              </layout>
@@ -942,7 +976,7 @@ QToolButton { padding: 5px 8px; }</string>
                <string>qcvPlaceholderHint</string>
               </property>
               <property name="text">
-               <string>Qt Designer placeholder: preview — image widget injected by Python.</string>
+               <string/>
               </property>
               <property name="wordWrap">
                <bool>true</bool>

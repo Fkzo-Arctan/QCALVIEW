@@ -156,6 +156,13 @@
             </property>
            </widget>
           </item>
+          <item row="3" column="0"><widget class="QLabel" name="lblZMode"><property name="text"><string>Vertex altitude source</string></property></widget></item>
+          <item row="3" column="1"><widget class="QComboBox" name="cmbAltitudeMode" /></item>
+          <item row="4" column="0"><widget class="QLabel" name="lblZField"><property name="text"><string>Absolute Z field (if selected)</string></property></widget></item>
+          <item row="4" column="1"><widget class="QLineEdit" name="leAbsoluteZField" /></item>
+          <item row="5" column="0"><widget class="QLabel" name="lblExtrusionMode"><property name="text"><string>Extrusion direction</string></property></widget></item>
+          <item row="5" column="1"><widget class="QComboBox" name="cmbExtrusionMode" /></item>
+          <item row="6" column="0" colspan="2"><widget class="QLabel" name="lblGeomZHint"><property name="text"><string>Absolute Z is kept unchanged; extrusion can be disabled or directed downwards. Same vertical datum as camera and DEM required.</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
          </layout>
         </widget>
        </item>

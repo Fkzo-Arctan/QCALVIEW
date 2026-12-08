@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>QCVModuleManagerDialog</class>
+ <widget class="QDialog" name="QCVModuleManagerDialog">
+  <property name="geometry"><rect><x>0</x><y>0</y><width>820</width><height>480</height></rect></property>
+  <property name="windowTitle"><string>QCALVIEW — Gestionnaire de modules</string></property>
+  <layout class="QVBoxLayout" name="modulesMainLayout">
+   <item><widget class="QLabel" name="lblModulesIntro">
+    <property name="text"><string>Installer, activer ou désactiver les modules sans redémarrer QGIS. Le fournisseur Processing est enregistré ou retiré immédiatement.</string></property>
+    <property name="wordWrap"><bool>true</bool></property>
+   </widget></item>
+   <item><widget class="QTableWidget" name="modulesTable">
+    <property name="editTriggers"><set>QAbstractItemView::NoEditTriggers</set></property>
+    <property name="selectionMode"><enum>QAbstractItemView::SingleSelection</enum></property>
+    <property name="selectionBehavior"><enum>QAbstractItemView::SelectRows</enum></property>
+    <column><property name="text"><string>Module</string></property></column>
+    <column><property name="text"><string>Version</string></property></column>
+    <column><property name="text"><string>Type</string></property></column>
+    <column><property name="text"><string>État</string></property></column>
+    <column><property name="text"><string>Installation</string></property></column>
+   </widget></item>
+   <item><layout class="QHBoxLayout" name="modulesButtonsLayout">
+    <item><widget class="QPushButton" name="btnInstallModule"><property name="text"><string>Installer un ZIP…</string></property></widget></item>
+    <item><widget class="QPushButton" name="btnToggleModule"><property name="text"><string>Activer / Désactiver</string></property></widget></item>
+    <item><widget class="QPushButton" name="btnRemoveModule"><property name="text"><string>Désinstaller</string></property></widget></item>
+    <item><widget class="QPushButton" name="btnRefreshModules"><property name="text"><string>Actualiser</string></property></widget></item>
+   </layout></item>
+   <item><layout class="QHBoxLayout" name="modulesFooterLayout">
+    <item><widget class="QPushButton" name="btnOpenModulesFolder"><property name="text"><string>Ouvrir le dossier des modules</string></property></widget></item>
+    <item><spacer name="footerSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>
+    <item><widget class="QPushButton" name="btnCloseModules"><property name="text"><string>Fermer</string></property></widget></item>
+   </layout></item>
+   <item><widget class="QLabel" name="lblModulesSecurity">
+    <property name="text"><string>Attention : un module exécute du code Python dans QGIS. Installer seulement des archives fiables. Un outil déjà ouvert doit être fermé avant de le remplacer.</string></property>
+    <property name="wordWrap"><bool>true</bool></property>
+   </widget></item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

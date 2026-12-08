@@ -1,9 +1,10 @@
+import logging
 from ._exceptions import qcv_suppress_exception as _qcv_suppress
 from ._i18n import tr
 from ._compat import QC
-import os, json
+import os, json, hashlib
 from datetime import datetime
-from qgis.PyQt.QtGui import QImage, QColor
+from qgis.PyQt.QtGui import QImage, QColor, QPixmap
 from qgis.PyQt.QtCore import QPoint
 from qgis.PyQt.QtWidgets import QMessageBox
 from qgis.core import QgsProject, QgsField, QgsVectorLayer, QgsMapLayerStyle, QgsMapThemeCollection, QgsCoordinateTransform, QgsPointXY, Qgis, NULL
@@ -11,6 +12,7 @@ from ._log import qcv_log
 from ._image_io import load_working_image, probe_image
 
 QCV_CAMERA_FIELDS = [
+    ("qcv_uid", QC.QMetaType_Type_QString, 40, 0, ["qcv_uid"]),
     ("qcv_id", QC.QMetaType_Type_QString, 64, 0, ["qcv_id"]),
     ("qcv_img", QC.QMetaType_Type_QString, 512, 0, ["qcv_img"]),
     ("qcv_mode", QC.QMetaType_Type_QString, 12, 0, ["qcv_mode", "qcv_source", "qcv_src"]),
@@ -57,6 +59,7 @@ def _qcv_style_to_dict(sty):
         'label_bg','label_bg_padding','label_bg_radius','label_halo','label_halo_width',
         'label_callout','label_callout_width','label_anchor_mode','label_text',
         'enable_25d','height_field_override','default_height_override','fill_polygons','fill_walls',
+        'altitude_mode','absolute_z_field','extrusion_mode','geometry_source',
         'use_qgis_style','qgis_theme_name','qgis_theme_style_name','schematic_enabled',
         'schematic_symbol_id','schematic_type','schematic_family','schematic_params','schematic_asset_paths','use_qgis_labels',
         'qgis_label_is_expression','qgis_label_expr','qgis_dash_pattern'
@@ -79,6 +82,10 @@ def _qcv_style_to_dict(sty):
     return out
 
 def _qcv_style_from_dict(sty, data):
+
+
+    if 'geometry_source' not in (data or {}):
+        sty.geometry_source = 'custom'
     for k,v in (data or {}).items():
         if k in ('layer_id','label_offset','pen_style') or k.endswith('_color') or k == 'color':
             continue
@@ -97,9 +104,8 @@ def _qcv_style_from_dict(sty, data):
         except Exception as _qcv_exc: _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:101")
 
 
+def _legacy_overlay_scope_token(self):
 
-def _overlay_scope_token(self):
-    """Stable project-entry scope for overlay state, isolated per camera layer."""
     try:
         layer = _camera_layer(self)
         lid = str(layer.id()) if layer is not None else 'default'
@@ -108,17 +114,241 @@ def _overlay_scope_token(self):
     return ''.join(ch if (ch.isalnum() or ch in '_-') else '_' for ch in lid)
 
 
+def _camera_layer_source_signature(self):
+
+
+
+    layer = _camera_layer(self)
+    if layer is None:
+        return 'default'
+    try:
+        provider = str(layer.providerType() or '')
+    except Exception:
+        provider = ''
+    try:
+        source = str(layer.source() or '')
+    except Exception:
+        source = ''
+    try:
+        name = str(layer.name() or '')
+    except Exception:
+        name = ''
+
+
+    src_norm = source.replace('\\', '/').strip()
+    if os.name == 'nt':
+        src_norm = src_norm.lower()
+
+
+    return f'{provider}|{src_norm}' if src_norm else f'{provider}|name:{name}'
+
+
+def _overlay_scope_token(self):
+
+    try:
+        sig = _camera_layer_source_signature(self)
+        digest = hashlib.sha1(str(sig).encode('utf-8', errors='replace'), usedforsecurity=False).hexdigest()[:20]
+        return f'src_{digest}'
+    except Exception:
+        return _legacy_overlay_scope_token(self)
+
+
+def _overlay_legacy_key(self, suffix):
+    return f'/overlay_state/{_legacy_overlay_scope_token(self)}/{suffix}'
+
+
 def _overlay_global_layers_key(self):
     return f'/overlay_state/{_overlay_scope_token(self)}/global_layers'
+
+
+def _overlay_forced_global_layers_key(self):
+
+    return f'/overlay_state/{_overlay_scope_token(self)}/global_forced_layers'
+
+
+def _overlay_read_forced_global_layer_ids(self):
+    try:
+        raw, found = QgsProject.instance().readEntry(
+            'QCALVIEW', _overlay_forced_global_layers_key(self), '')
+        data = json.loads(str(raw)) if found and raw else []
+        return [str(lid) for lid in data] if isinstance(data, list) else []
+    except Exception as exc:
+        qcv_log(f'Unable to read explicitly global overlays: {exc}', 'PDV/OVERLAYS', 'WARNING')
+        return []
+
+
+def _overlay_write_forced_global_layer_ids(self, layer_ids):
+    try:
+        clean = list(dict.fromkeys(str(x) for x in layer_ids if str(x).strip()))
+        ok = bool(QgsProject.instance().writeEntry(
+            'QCALVIEW', _overlay_forced_global_layers_key(self),
+            json.dumps(clean, ensure_ascii=False, separators=(',', ':'))))
+        if ok:
+            QgsProject.instance().setDirty(True)
+        return ok
+    except Exception as exc:
+        qcv_log(f'Unable to write explicitly global overlays: {exc}', 'PDV/OVERLAYS', 'WARNING')
+        return False
 
 
 def _overlay_global_styles_key(self):
     return f'/overlay_state/{_overlay_scope_token(self)}/global_styles'
 
+def _overlay_theme_avr_styles_key(self):
+
+    return f'/overlay_state/{_overlay_scope_token(self)}/theme_avr_styles'
+
+
+def _overlay_read_entry_with_legacy(self, key, legacy_suffix, default):
+
+    project = QgsProject.instance()
+    try:
+        raw, found = project.readEntry('QCALVIEW', key, '')
+        if found and raw:
+            return raw, True
+    except Exception:
+        logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
+    try:
+        legacy_key = _overlay_legacy_key(self, legacy_suffix)
+        raw, found = project.readEntry('QCALVIEW', legacy_key, '')
+        if found and raw:
+
+
+            try:
+                if project.writeEntry('QCALVIEW', key, str(raw)):
+                    project.setDirty(True)
+            except Exception:
+                logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
+            return raw, True
+    except Exception:
+        logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
+    return default, False
+
+
+_AVR_THEME_FIELDS = (
+    'schematic_enabled',
+    'schematic_symbol_id',
+    'schematic_type',
+    'schematic_family',
+    'schematic_params',
+    'schematic_asset_paths',
+)
+
+
+def _overlay_active_theme_name(self):
+
+    try:
+        combo = getattr(self, 'cmb_qgis_theme', None)
+        if combo is None:
+            return ''
+        name = str(combo.currentData() or combo.currentText() or '').strip()
+        return '' if (not name or name.startswith('—')) else name
+    except Exception:
+        return ''
+
+
+def _overlay_avr_payload(sty):
+
+
+
+    out = {}
+    for key in _AVR_THEME_FIELDS:
+        try:
+            value = getattr(sty, key)
+            if isinstance(value, (str, int, float, bool)) or value is None or isinstance(value, (dict, list)):
+                out[key] = value
+        except Exception as _qcv_exc:
+            _qcv_suppress(_qcv_exc, 'core/_camera_layer_ops.py:avr-payload')
+    return out
+
+
+def _overlay_read_theme_avr_styles(self):
+    try:
+        raw, found = _overlay_read_entry_with_legacy(self, _overlay_theme_avr_styles_key(self), 'theme_avr_styles', '')
+        if not found or not raw:
+            return {}
+        vals = json.loads(str(raw))
+        return vals if isinstance(vals, dict) else {}
+    except Exception as exc:
+        qcv_log(f"Unable to read theme AVR styles: {exc}", 'PDV/OVERLAYS', 'WARNING')
+        return {}
+
+
+def _overlay_write_theme_avr_styles(self, styles):
+    try:
+        clean = styles if isinstance(styles, dict) else {}
+        ok = bool(QgsProject.instance().writeEntry(
+            'QCALVIEW', _overlay_theme_avr_styles_key(self),
+            json.dumps(clean, ensure_ascii=False, separators=(',', ':'))
+        ))
+        if ok:
+            QgsProject.instance().setDirty(True)
+        return ok
+    except Exception as exc:
+        qcv_log(f"Unable to write theme AVR styles: {exc}", 'PDV/OVERLAYS', 'WARNING')
+        return False
+
+
+def _overlay_store_theme_avr_style(self, sty, theme_name=None):
+
+
+
+    try:
+        name = str(theme_name if theme_name is not None else _overlay_active_theme_name(self)).strip()
+        if not name or name.startswith('—'):
+            return False
+        layer = getattr(sty, 'layer', None)
+        lid = str(layer.id()) if layer is not None else ''
+        if not lid:
+            return False
+        all_styles = _overlay_read_theme_avr_styles(self)
+        theme_styles = dict(all_styles.get(name) or {})
+        theme_styles[lid] = _overlay_avr_payload(sty)
+        all_styles[name] = theme_styles
+        return _overlay_write_theme_avr_styles(self, all_styles)
+    except Exception as exc:
+        qcv_log(f"Theme AVR style not saved: {exc}", 'PDV/OVERLAYS', 'WARNING')
+        return False
+
+
+def _overlay_store_theme_avr_styles(self, theme_name=None, styles=None):
+    name = str(theme_name if theme_name is not None else _overlay_active_theme_name(self)).strip()
+    if not name or name.startswith('—'):
+        return False
+    ok = True
+    for sty in list(styles if styles is not None else (getattr(self, 'layer_styles', []) or [])):
+        ok = bool(_overlay_store_theme_avr_style(self, sty, name)) and ok
+    return ok
+
+
+def _overlay_apply_theme_avr_style(self, sty, theme_name, fallback_data=None):
+
+
+
+    try:
+        name = str(theme_name or '').strip()
+        layer = getattr(sty, 'layer', None)
+        lid = str(layer.id()) if layer is not None else ''
+        if not name or not lid:
+            return sty
+        all_styles = _overlay_read_theme_avr_styles(self)
+        data = dict((all_styles.get(name) or {}).get(lid) or {})
+        if not data and isinstance(fallback_data, dict):
+            data = {k: fallback_data[k] for k in _AVR_THEME_FIELDS if k in fallback_data}
+        for key, value in data.items():
+            if key in _AVR_THEME_FIELDS and hasattr(sty, key):
+                try:
+                    setattr(sty, key, value)
+                except Exception as _qcv_exc:
+                    _qcv_suppress(_qcv_exc, 'core/_camera_layer_ops.py:avr-restore-field')
+    except Exception as exc:
+        qcv_log(f"Unable to apply theme AVR style: {exc}", 'PDV/OVERLAYS', 'WARNING')
+    return sty
+
 
 def _overlay_read_global_layer_ids(self):
     try:
-        raw, found = QgsProject.instance().readEntry('QCALVIEW', _overlay_global_layers_key(self), '')
+        raw, found = _overlay_read_entry_with_legacy(self, _overlay_global_layers_key(self), 'global_layers', '')
         if not found or not raw:
             return []
         vals = json.loads(str(raw))
@@ -156,7 +386,7 @@ def _overlay_write_global_layer_ids(self, layer_ids):
 
 def _overlay_read_global_styles(self):
     try:
-        raw, found = QgsProject.instance().readEntry('QCALVIEW', _overlay_global_styles_key(self), '')
+        raw, found = _overlay_read_entry_with_legacy(self, _overlay_global_styles_key(self), 'global_styles', '')
         if not found or not raw:
             return {}
         vals = json.loads(str(raw))
@@ -183,8 +413,8 @@ def _overlay_write_global_styles(self, styles):
 
 def _overlay_style_payload_global(sty):
     data = _qcv_style_to_dict(sty)
-    # Visibility and native-theme references are viewpoint-scoped. Everything
-    # else is the QCALVIEW layer style and is shared between viewpoints.
+
+
     for key in ('visible', 'qgis_theme_name', 'qgis_theme_style_name'):
         data.pop(key, None)
     return data
@@ -205,7 +435,7 @@ def _overlay_store_global_style(self, sty):
 
 
 def _overlay_apply_global_style(self, sty, fallback_data=None):
-    """Apply the global style of sty.layer while keeping PDV visibility/theme refs."""
+
     try:
         layer = getattr(sty, 'layer', None)
         lid = str(layer.id()) if layer is not None else ''
@@ -215,8 +445,8 @@ def _overlay_apply_global_style(self, sty, fallback_data=None):
         gdata = styles.get(lid)
         if not isinstance(gdata, dict):
             if isinstance(fallback_data, dict):
-                # Migrate the currently loaded layer style when it is first encountered.
-                # to the new global-style model.
+
+
                 seed = dict(fallback_data)
                 for key in ('visible', 'qgis_theme_name', 'qgis_theme_style_name'):
                     seed.pop(key, None)
@@ -263,11 +493,19 @@ def _overlay_set_layer_global(self, sty_or_layer, enabled=True):
             _overlay_store_global_style(self, sty)
     else:
         ids = [x for x in ids if x != lid]
+
+
+    forced = _overlay_read_forced_global_layer_ids(self)
+    forced = [x for x in forced if x != lid]
+    if enabled:
+        forced.append(lid)
+    if not _overlay_write_forced_global_layer_ids(self, forced):
+        return False
     return _overlay_write_global_layer_ids(self, ids)
 
 
 def _overlay_remove_layer_from_all_saved_states(self, layer_id):
-    """Remove a layer from every saved PDV visual state for the active camera layer."""
+
     lid = str(layer_id or '')
     if not lid:
         return
@@ -297,7 +535,18 @@ def _overlay_remove_layer_from_all_saved_states(self, layer_id):
                     visibility = {str(k): bool(v) for k, v in dict(ov.get('visibility') or {}).items() if str(k) != lid}
                     order = [str(x) for x in list(ov.get('order') or []) if str(x) != lid]
                     ov.update({'local_add': local_add, 'removed': removed, 'visibility': visibility, 'order': order})
+                    ov['local_styles'] = {k: v for k, v in dict(ov.get('local_styles') or {}).items() if str(k) != lid}
                     state['overrides'] = ov
+                    theme_states = dict(state.get('theme_overrides') or {})
+                    for theme_name, theme_state in list(theme_states.items()):
+                        theme_state = dict(theme_state or {})
+                        theme_state['added'] = [x for x in list(theme_state.get('added') or []) if str(x) != lid]
+                        theme_state['removed'] = [x for x in list(theme_state.get('removed') or []) if str(x) != lid]
+                        theme_state['order'] = [x for x in list(theme_state.get('order') or []) if str(x) != lid]
+                        theme_state['visibility'] = {k: v for k, v in dict(theme_state.get('visibility') or {}).items() if str(k) != lid}
+                        theme_state['local_styles'] = {k: v for k, v in dict(theme_state.get('local_styles') or {}).items() if str(k) != lid}
+                        theme_states[theme_name] = theme_state
+                    state['theme_overrides'] = theme_states
                 else:
                     overlays = list(state.get('overlays') or [])
                     state['overlays'] = [d for d in overlays if str((d or {}).get('layer_id') or '') != lid]
@@ -315,6 +564,8 @@ def _overlay_remove_layer_globally(self, layer_id):
         return False
     ids = [x for x in _overlay_read_global_layer_ids(self) if x != lid]
     _overlay_write_global_layer_ids(self, ids)
+    _overlay_write_forced_global_layer_ids(
+        self, [x for x in _overlay_read_forced_global_layer_ids(self) if x != lid])
     styles = _overlay_read_global_styles(self)
     if lid in styles:
         styles.pop(lid, None)
@@ -324,7 +575,7 @@ def _overlay_remove_layer_globally(self, layer_id):
 
 
 def _overlay_autosave_current_visual_state(self):
-    """Persist layer-stack changes without requiring the camera Save button."""
+
     try:
         fid = _camera_current_fid(self)
         if fid is None:
@@ -343,7 +594,7 @@ def _camera_legacy_visual_state_key(self, fid):
 
 
 def _camera_pdv_identity(self, fid):
-    """Stable PDV identity: qcv_uid, then qcv_id, then FID."""
+
     layer = _camera_layer(self)
     if layer is None or fid is None:
         return ''
@@ -362,16 +613,30 @@ def _camera_pdv_identity(self, fid):
             if not real:
                 continue
             try:
-                value = str(feat[real] or '').strip()
+                raw = feat[real]
+
+
+                if raw is None or raw == NULL:
+                    continue
+                value = str(raw).strip()
             except Exception:
                 value = ''
-            if value:
+            if value and value.lower() not in ('null', 'none', 'nan'):
                 safe = ''.join(ch if (ch.isalnum() or ch in '_-.') else '_' for ch in value)
                 return f'{candidate}_{safe}'
     return f'fid_{int(fid)}'
 
 
 def _camera_visual_state_key(self, fid):
+    layer = _camera_layer(self)
+    ident = _camera_pdv_identity(self, fid)
+    if layer is None or not ident:
+        return ''
+    return f'/pdv_state_v5/{_overlay_scope_token(self)}/{ident}'
+
+
+def _camera_r18_visual_state_key(self, fid):
+
     layer = _camera_layer(self)
     ident = _camera_pdv_identity(self, fid)
     if layer is None or not ident:
@@ -405,7 +670,7 @@ def _qcv_widget_float(self, name, default=0.0):
 
 
 def _camera_capture_plugin_settings(self):
-    """PDV-only settings. Terrain/MNT defaults live in project_state_v5."""
+
     out = {
         'cb_occ_objects': _qcv_widget_bool(self, 'cb_occ_objects', True),
         'cb_transparent_objects': _qcv_widget_bool(self, 'cb_transparent_objects'),
@@ -425,6 +690,7 @@ def _camera_capture_plugin_settings(self):
     if out['relief_specific']:
         try:
             out['relief_mode_override'] = str(self._relief_mode_id() or 'none')
+            out['terrain_occlusion_override'] = self.cb_occ_terrain.isChecked()
         except Exception:
             out['relief_mode_override'] = 'none'
     return out
@@ -452,6 +718,9 @@ def _camera_restore_plugin_settings(self, data):
             w = self.txt_hfield; old = w.blockSignals(True); w.setText(str(data.get('height_field') or '')); w.blockSignals(old)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:452")
+    # Saved viewpoints restore fields with Qt signals blocked: refresh validation explicitly.
+    if hasattr(self, '_update_height_field_warning'):
+        self._update_height_field_warning()
 
     specific = bool(data.get('relief_specific', False))
     try:
@@ -462,62 +731,199 @@ def _camera_restore_plugin_settings(self, data):
         _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:460")
     try:
         if specific:
-            self._set_relief_mode_id(str(data.get('relief_mode_override') or 'none'))
+            self._set_relief_mode_id(data.get('relief_mode_override'), data.get('terrain_occlusion_override'), data.get('wire_mode_override'))
         else:
             state = self._project_state_read() if hasattr(self, '_project_state_read') else {}
             terrain = dict(state.get('terrain') or {})
-            self._set_relief_mode_id(str(terrain.get('relief_mode') or 'none'))
+            self._set_relief_mode_id(terrain.get('relief_mode'), terrain.get('terrain_occlusion'), terrain.get('wire_mode'))
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, 'core/_camera_layer_ops.py:restore-relief-mode')
 
 
+def _camera_theme_style_names(self, theme_name):
+
+
+
+    name = str(theme_name or '').strip()
+    if not name:
+        return {}
+    try:
+        coll = QgsProject.instance().mapThemeCollection()
+        if coll is None or not coll.hasMapTheme(name):
+            return {}
+        records = list(coll.mapThemeState(name).layerRecords())
+    except Exception:
+        return {}
+    out = {}
+    for rec in records:
+        try:
+            layer = rec.layer()
+            if layer is None:
+                continue
+            visible = getattr(rec, 'isVisible', True)
+            visible = visible() if callable(visible) else visible
+            if not bool(visible):
+                continue
+            using = getattr(rec, 'usingCurrentStyle', False)
+            using = using() if callable(using) else using
+            style = getattr(rec, 'currentStyle', '')
+            style = style() if callable(style) else style
+            out[str(layer.id())] = str(style or '') if bool(using) else ''
+        except Exception:
+            logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
+            continue
+    return out
+
+
+def _camera_theme_controlled_layer_ids(self):
+
+
+
+    project = QgsProject.instance()
+    try:
+        coll = project.mapThemeCollection()
+        names = list(coll.mapThemes()) if coll is not None else []
+    except Exception:
+        return []
+    camera = _camera_layer(self)
+    try:
+        camera_id = str(camera.id()) if camera is not None else ''
+    except Exception:
+        camera_id = ''
+    out = []
+    for raw_name in names:
+        name = str(raw_name or '').strip()
+        if not name or name.startswith('__QCALVIEW_PDV__'):
+            continue
+        try:
+            ids = [str(x) for x in coll.mapThemeVisibleLayerIds(name)]
+        except Exception:
+            ids = []
+            try:
+                ids = [str(lyr.id()) for lyr in coll.mapThemeVisibleLayers(name) if lyr is not None]
+            except Exception:
+                logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
+        for lid in ids:
+            lid = str(lid or '').strip()
+            if not lid or lid == camera_id or lid in out:
+                continue
+            try:
+                lyr = project.mapLayer(lid)
+            except Exception:
+                lyr = None
+            if isinstance(lyr, QgsVectorLayer):
+                out.append(lid)
+    return out
+
+
 def _camera_base_layer_ids(self):
+
+
+
     out = []
     try:
         vals = self._project_base_layer_ids() if hasattr(self, '_project_base_layer_ids') else []
     except Exception:
         vals = []
-    for lid in list(vals or []) + list(_overlay_read_global_layer_ids(self) or []):
+    current_base = []
+    for lid in list(vals or []):
         lid = str(lid or '').strip()
-        if lid and lid not in out:
+        if lid and lid not in current_base:
+            current_base.append(lid)
+    theme_controlled = set(_camera_theme_controlled_layer_ids(self))
+    explicit_global = set(_overlay_read_forced_global_layer_ids(self))
+    for lid in current_base:
+        if lid not in out:
             out.append(lid)
+    for lid in list(_overlay_read_global_layer_ids(self) or []):
+        lid = str(lid or '').strip()
+        if not lid or lid in out:
+            continue
+        if lid in theme_controlled and lid not in explicit_global:
+            continue
+        out.append(lid)
     return out
 
 
-def _camera_collect_visual_state_snapshot(self):
-    """Version 5: store only PDV deltas relative to project/base theme."""
-    effective = []
-    visibility = {}
+def _camera_active_theme_scope(self):
+
+    try:
+        name = str(self._project_base_theme_name() or '')
+    except Exception:
+        name = str(_overlay_active_theme_name(self) or '')
+    return name or '__QCALVIEW_NO_THEME__'
+
+
+def _camera_collect_visual_state_snapshot(self, *, store_styles=True):
+
+
+
+    effective, visible, current_styles = [], {}, {}
     for sty in list(getattr(self, 'layer_styles', []) or []):
         try:
             lid = str(sty.layer.id())
-        except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:493")
+        except Exception as exc:
+            _qcv_suppress(exc, 'core/_camera_layer_ops.py:snapshot-layer-id')
             continue
         if not lid or lid in effective:
             continue
         effective.append(lid)
-        visibility[lid] = bool(getattr(sty, 'visible', True))
+        visible[lid] = bool(getattr(sty, 'visible', True))
+        current_styles[lid] = sty
         try:
+            if not store_styles or getattr(sty, '_qcv_local_only', False):
+                continue
             _overlay_store_global_style(self, sty)
-        except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:501")
+            if not bool(getattr(self, '_processing_runtime', False)):
+                _overlay_store_theme_avr_style(self, sty)
+        except Exception as exc:
+            _qcv_suppress(exc, 'core/_camera_layer_ops.py:snapshot-style')
     base_ids = _camera_base_layer_ids(self)
-    local_add = [lid for lid in effective if lid not in base_ids]
-    removed = [lid for lid in base_ids if lid not in effective]
-    # Default inherited visibility is True. Persist only actual visibility
-    # overrides so an untouched PDV remains clean and follows later base changes.
-    visibility = {lid: val for lid, val in visibility.items() if not bool(val)}
-    default_order = [lid for lid in base_ids if lid not in removed] + [lid for lid in local_add if lid not in base_ids]
-    order_override = effective if effective != default_order else []
+    theme_controlled = set(_camera_theme_controlled_layer_ids(self))
+    force_global = set(_overlay_read_forced_global_layer_ids(self))
+
+
+    local_add = [lid for lid in effective if lid not in base_ids and lid not in theme_controlled]
+    removed = [lid for lid in base_ids if lid not in effective and lid not in theme_controlled]
+    non_theme_order = [lid for lid in effective if lid not in theme_controlled]
+    default_non_theme_order = [lid for lid in base_ids if lid not in removed and lid not in theme_controlled] + local_add
+    theme_add = [lid for lid in effective if lid not in base_ids and lid in theme_controlled]
+    theme_removed = [lid for lid in base_ids if lid not in effective and lid in theme_controlled and lid not in force_global]
+    theme_order = [lid for lid in effective if lid in theme_controlled]
+    default_theme_order = [lid for lid in base_ids if lid in theme_controlled and lid not in theme_removed] + theme_add
+    theme_visibility = {lid: False for lid in theme_order if not visible.get(lid, True)}
+
+
+    local_styles = {
+        lid: _overlay_style_payload_global(current_styles[lid])
+        for lid in non_theme_order if lid in current_styles
+    }
+
+
+    theme_local_styles = {
+        lid: _overlay_avr_payload(current_styles[lid])
+        for lid in theme_order if lid in current_styles
+    }
     return {
-        'version': 5,
+        'version': 6,
         'pdv_uid': _camera_pdv_identity(self, getattr(self, '_camera_current_fid', None)),
         'overrides': {
             'local_add': local_add,
             'removed': removed,
-            'visibility': visibility,
-            'order': order_override,
+            'visibility': {lid: False for lid in non_theme_order if not visible.get(lid, True)},
+            'order': non_theme_order if non_theme_order != default_non_theme_order else [],
+            'local_styles': local_styles,
+            'scoped_styles': {lid: _overlay_style_payload_global(sty)
+                              for lid, sty in current_styles.items()
+                              if getattr(sty, '_qcv_local_only', False)},
+        },
+        'theme_scope': _camera_active_theme_scope(self),
+        'theme_override': {
+            'added': theme_add,
+            'removed': theme_removed,
+            'visibility': theme_visibility,
+            'order': theme_order if theme_order != default_theme_order else [],
+            'local_styles': theme_local_styles,
         },
         'settings': _camera_capture_plugin_settings(self),
     }
@@ -526,11 +932,22 @@ def _camera_collect_visual_state_snapshot(self):
 def _camera_state_effective_compare(state):
     state = dict(state or {})
     ov = dict(state.get('overrides') or {})
+    scope = str(state.get('theme_scope') or '__QCALVIEW_NO_THEME__')
+
+
+    scopes = state.get('theme_overrides')
+    if isinstance(scopes, dict):
+        current = dict(scopes.get(scope) or {})
+    else:
+        current = dict(state.get('theme_override') or {})
     return {
         'local_add': [str(x) for x in list(ov.get('local_add') or [])],
         'removed': [str(x) for x in list(ov.get('removed') or [])],
         'visibility': {str(k): bool(v) for k, v in dict(ov.get('visibility') or {}).items()},
         'order': [str(x) for x in list(ov.get('order') or [])],
+        'local_styles': dict(ov.get('local_styles') or {}),
+        'theme_scope': scope,
+        'theme_override': current,
         'settings': dict(state.get('settings') or {}),
     }
 
@@ -546,7 +963,25 @@ def _camera_read_saved_state(self, fid):
                 if isinstance(data, dict):
                     return data, True, False
         except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:546")
+            _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:read-state-r19")
+
+
+    r18_key = _camera_r18_visual_state_key(self, fid)
+    if r18_key and r18_key != key:
+        try:
+            raw, found = project.readEntry('QCALVIEW', r18_key, '')
+            if found and raw:
+                data = json.loads(str(raw))
+                if isinstance(data, dict):
+                    try:
+                        if key and project.writeEntry('QCALVIEW', key, str(raw)):
+                            project.setDirty(True)
+                    except Exception:
+                        logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
+                    return data, True, False
+        except Exception as _qcv_exc:
+            _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:read-state-r18")
+
     legacy_key = _camera_legacy_visual_state_key(self, fid)
     if legacy_key:
         try:
@@ -556,7 +991,7 @@ def _camera_read_saved_state(self, fid):
                 if isinstance(data, dict):
                     return data, True, True
         except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:556")
+            _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:read-state-legacy")
     return {}, False, False
 
 
@@ -592,7 +1027,7 @@ def _camera_theme_layer_ids(self, theme_name):
 
 def _camera_migrate_legacy_state(self, legacy):
     legacy = dict(legacy or {})
-    # Seed project-global terrain/theme from the first legacy PDV encountered.
+
     try:
         if hasattr(self, '_project_seed_from_legacy_pdv'):
             self._project_seed_from_legacy_pdv(legacy.get('settings') or {}, legacy.get('theme') or '')
@@ -623,7 +1058,7 @@ def _camera_migrate_legacy_state(self, legacy):
     removed = [lid for lid in base_ids if lid not in effective]
     settings = dict(legacy.get('settings') or {})
     specific = bool(settings.get('relief_specific', False))
-    # Legacy project states stored relief mode per viewpoint; treat it as the project default during migration.
+
     pdv_settings = {
         'cb_occ_objects': bool(settings.get('cb_occ_objects', True)),
         'cb_transparent_objects': bool(settings.get('cb_transparent_objects', False)),
@@ -656,7 +1091,9 @@ def _camera_visual_state_dirty(self, fid):
         if legacy:
             saved = _camera_migrate_legacy_state(self, saved)
         if not found:
-            saved = {'version': 5, 'overrides': {'local_add': [], 'removed': [], 'visibility': {}, 'order': []}, 'settings': {}}
+            saved = {'version': 6, 'overrides': {'local_add': [], 'removed': [], 'visibility': {}, 'order': []}, 'settings': {}}
+
+        saved['theme_scope'] = current['theme_scope']
         a = json.dumps(_camera_state_effective_compare(current), ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         b = json.dumps(_camera_state_effective_compare(saved), ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         return a != b
@@ -665,29 +1102,61 @@ def _camera_visual_state_dirty(self, fid):
         return True
 
 
-def _camera_capture_visual_state(self, fid):
+def _camera_capture_visual_state(self, fid, preserve_overrides=False):
+
+
+
     key = _camera_visual_state_key(self, fid)
-    if not key:
+    if not key or bool(getattr(self, '_processing_runtime', False)):
+        return False
+    active_fid = _camera_current_fid(self)
+    if active_fid is not None and int(active_fid) != int(fid):
+        qcv_log(f'Refusing to save viewpoint {fid} while {active_fid} is active.', 'PDV/SAVE', 'WARNING')
         return False
     project = QgsProject.instance()
-    state = _camera_collect_visual_state_snapshot(self)
+    current = _camera_collect_visual_state_snapshot(self)
+    saved, found, was_legacy = _camera_read_saved_state(self, fid)
+    if was_legacy:
+        saved = _camera_migrate_legacy_state(self, saved)
+    saved = dict(saved or {}) if found else {}
+    state = dict(current)
+    old_themes = dict(saved.get('theme_overrides') or {})
+    scope = str(state.pop('theme_scope', '__QCALVIEW_NO_THEME__'))
+    theme_delta = dict(state.pop('theme_override', {}) or {})
+    if preserve_overrides and found:
+
+
+        state['overrides'] = dict(saved.get('overrides') or {})
+        if scope not in old_themes and isinstance(saved.get('theme_override'), dict):
+            old_themes[scope] = dict(saved['theme_override'])
+    else:
+        old_themes[scope] = theme_delta
+    state['theme_overrides'] = old_themes
+    state['version'] = 6
+    state['pdv_uid'] = _camera_pdv_identity(self, fid)
     try:
-        state['pdv_uid'] = _camera_pdv_identity(self, fid)
-        payload = json.dumps(state, ensure_ascii=False, separators=(',', ':'))
-        ok = bool(project.writeEntry('QCALVIEW', key, payload))
+        ok = bool(project.writeEntry('QCALVIEW', key,
+            json.dumps(state, ensure_ascii=False, separators=(',', ':'))))
         if ok:
-            project.setDirty(True)
+
+
+            raw_check, found_check = project.readEntry('QCALVIEW', key, '')
+            ok = bool(found_check and raw_check and json.loads(str(raw_check)) == state)
+            if ok:
+                project.setDirty(True)
+            else:
+                qcv_log(f'PDV {fid}: project state read-back mismatch', 'PDV/SAVE', 'CRITICAL')
     except Exception as exc:
-        qcv_log(f"Failed to save viewpoint {fid}: {exc}", 'PDV/SAVE', 'CRITICAL')
+        qcv_log(f'Failed to save viewpoint {fid}: {exc}', 'PDV/SAVE', 'CRITICAL')
         ok = False
     self._camera_last_visual_capture_fid = int(fid)
-    local_count = len(list((state.get('overrides') or {}).get('local_add') or []))
+    count = len(list((state.get('overrides') or {}).get('local_add') or [])) + sum(
+        len(list((entry or {}).get('added') or [])) for entry in old_themes.values())
     self._camera_last_visual_capture_summary = (
-        f"QCALVIEW v5 state saved ({local_count} local addition(s))"
-        if ok else 'failed to save QCALVIEW state'
-    )
+        f'QCALVIEW v6 visual state saved ({count} explicit additions, {len(old_themes)} theme scopes)'
+        if ok else 'failed to save QCALVIEW state')
     if ok:
-        qcv_log(f"PDV {fid}: {self._camera_last_visual_capture_summary}", 'PDV/SAVE', 'SUCCESS')
+        qcv_log(f'PDV {fid}: {self._camera_last_visual_capture_summary}', 'PDV/SAVE', 'SUCCESS')
     return ok
 
 
@@ -700,20 +1169,60 @@ def _camera_restore_visual_state(self, fid):
         saved = {}
     ov = dict(saved.get('overrides') or {})
     base_ids = _camera_base_layer_ids(self)
-    removed = {str(x) for x in list(ov.get('removed') or []) if str(x)}
-    local_add = [str(x) for x in list(ov.get('local_add') or []) if str(x)]
-    effective = [lid for lid in base_ids if lid not in removed]
-    for lid in local_add:
+    theme_controlled = set(_camera_theme_controlled_layer_ids(self))
+    forced_global = set(_overlay_read_forced_global_layer_ids(self))
+    theme_scope = _camera_active_theme_scope(self)
+    theme_state = dict((saved.get('theme_overrides') or {}).get(theme_scope) or {})
+
+
+    removed = {
+        str(x) for x in list(ov.get('removed') or [])
+        if str(x) and str(x) not in theme_controlled
+    }
+    local_add = [
+        str(x) for x in list(ov.get('local_add') or [])
+        if str(x) and str(x) not in theme_controlled
+    ]
+    theme_removed = {
+        str(x) for x in list(theme_state.get('removed') or [])
+        if str(x) in theme_controlled and str(x) not in forced_global
+    }
+    theme_add = [
+        str(x) for x in list(theme_state.get('added') or [])
+        if str(x) in theme_controlled
+    ]
+    effective = [lid for lid in base_ids if lid not in removed and lid not in theme_removed]
+    for lid in local_add + theme_add:
         if lid not in effective:
             effective.append(lid)
-    order = [str(x) for x in list(ov.get('order') or []) if str(x)]
-    if order:
-        ranked = [lid for lid in order if lid in effective]
-        for lid in effective:
-            if lid not in ranked:
-                ranked.append(lid)
-        effective = ranked
-    visibility = {str(k): bool(v) for k, v in dict(ov.get('visibility') or {}).items()}
+    non_theme_order = [
+        str(x) for x in list(ov.get('order') or [])
+        if str(x) and str(x) not in theme_controlled
+    ]
+    theme_order = [
+        str(x) for x in list(theme_state.get('order') or [])
+        if str(x) and str(x) in theme_controlled
+    ]
+    if non_theme_order or theme_order:
+        theme_part = [lid for lid in effective if lid in theme_controlled]
+        non_theme = [lid for lid in effective if lid not in theme_controlled]
+        ordered_theme = [lid for lid in theme_order if lid in theme_part]
+        ordered_non_theme = [lid for lid in non_theme_order if lid in non_theme]
+        effective = ordered_theme + [x for x in theme_part if x not in ordered_theme] + \
+                    ordered_non_theme + [x for x in non_theme if x not in ordered_non_theme]
+    visibility = {
+        str(k): bool(v) for k, v in dict(ov.get('visibility') or {}).items()
+        if str(k) not in theme_controlled
+    }
+    visibility.update({
+        str(k): bool(v) for k, v in dict(theme_state.get('visibility') or {}).items()
+        if str(k) in theme_controlled
+    })
+    local_styles = dict(ov.get('local_styles') or {})
+    local_styles.update(dict(theme_state.get('local_styles') or {}))
+
+
+    local_styles = {str(k): v for k, v in local_styles.items() if str(k) in effective}
     legacy_styles = dict(saved.get('_legacy_styles') or {})
 
     restored = []
@@ -721,6 +1230,28 @@ def _camera_restore_visual_state(self, fid):
         from ._layerstyle import LayerStyle
         global_styles = _overlay_read_global_styles(self)
         changed = False
+        try:
+            theme_name = str(self._project_base_theme_name() if hasattr(self, '_project_base_theme_name') else _overlay_active_theme_name(self) or '').strip()
+        except Exception:
+            theme_name = str(_overlay_active_theme_name(self) or '').strip()
+        current_theme_ids = set(_camera_theme_layer_ids(self, theme_name)) if theme_name else set()
+        try:
+            theme_style_overrides = _camera_theme_style_names(self, theme_name) if theme_name else {}
+        except Exception:
+            theme_style_overrides = {}
+
+
+        try:
+            from ._utils_ops import (
+                _sync_layer_style_from_qgis, _sync_layer_labels_from_qgis,
+                _temporarily_extract_style_from_named_qgis_style, _opacity_factor,
+            )
+        except Exception:
+            _sync_layer_style_from_qgis = None
+            _sync_layer_labels_from_qgis = None
+            _temporarily_extract_style_from_named_qgis_style = None
+            _opacity_factor = None
+
         for lid in effective:
             lyr = project.mapLayer(lid)
             if lyr is None:
@@ -728,15 +1259,66 @@ def _camera_restore_visual_state(self, fid):
             sty = LayerStyle(lyr)
             fallback = legacy_styles.get(lid)
             gdata = global_styles.get(lid)
-            if isinstance(gdata, dict):
-                _qcv_style_from_dict(sty, gdata)
-            elif isinstance(fallback, dict):
-                _qcv_style_from_dict(sty, fallback)
-                global_styles[lid] = _overlay_style_payload_global(sty)
-                changed = True
+
+            if lid in current_theme_ids and theme_name:
+
+
+                sty.qgis_theme_name = theme_name
+                sty.qgis_theme_style_name = str(theme_style_overrides.get(lid, '') or '')
+                try:
+                    if sty.qgis_theme_style_name and _temporarily_extract_style_from_named_qgis_style is not None:
+                        qsty = _temporarily_extract_style_from_named_qgis_style(self, lyr, sty.qgis_theme_style_name, sty)
+                        sty.color = qsty['color']
+                        sty.fill_color = qsty['fill_color']
+                        sty.width = qsty['width']
+                        sty.pen_style = qsty['pen_style']
+                        sty.qgis_dash_pattern = list(qsty.get('dash_pattern', []) or [])
+                        if _opacity_factor is not None:
+                            sty.opacity = _opacity_factor(qsty.get('opacity', getattr(sty, 'opacity', 1.0)), 1.0)
+                        else:
+                            sty.opacity = qsty.get('opacity', getattr(sty, 'opacity', 1.0))
+                        sty.fill_polygons = qsty['fill_polygons']
+                        sty.qgis_fill_style = qsty.get('fill_style')
+                    elif _sync_layer_style_from_qgis is not None:
+                        _sync_layer_style_from_qgis(self, sty, feat=None)
+                except Exception:
+                    if _sync_layer_style_from_qgis is not None:
+                        try:
+                            _sync_layer_style_from_qgis(self, sty, feat=None)
+                        except Exception:
+                            logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
+                if _sync_layer_labels_from_qgis is not None:
+                    try:
+                        _sync_layer_labels_from_qgis(self, sty)
+                    except Exception:
+                        logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
+                _overlay_apply_theme_avr_style(self, sty, theme_name, fallback_data=gdata)
+                sty.visible = bool(visibility.get(lid, True))
             else:
-                global_styles[lid] = _overlay_style_payload_global(sty)
-                changed = True
+
+
+                if isinstance(gdata, dict):
+                    _qcv_style_from_dict(sty, gdata)
+                elif isinstance(fallback, dict):
+                    _qcv_style_from_dict(sty, fallback)
+                    global_styles[lid] = _overlay_style_payload_global(sty)
+                    changed = True
+                else:
+                    global_styles[lid] = _overlay_style_payload_global(sty)
+                    changed = True
+                if theme_name:
+                    _overlay_apply_theme_avr_style(self, sty, theme_name, fallback_data=gdata)
+                sty.visible = bool(visibility.get(lid, True))
+            if isinstance(local_styles.get(lid), dict):
+
+
+                _qcv_style_from_dict(sty, local_styles[lid])
+            scoped = (ov.get('scoped_styles') or {}).get(lid)
+            if isinstance(scoped, dict):
+                current_visibility = sty.visible
+                _qcv_style_from_dict(sty, scoped)
+                sty.visible = current_visibility
+                sty._qcv_local_only = True
             sty.visible = bool(visibility.get(lid, True))
             restored.append(sty)
         if changed:
@@ -747,20 +1329,19 @@ def _camera_restore_visual_state(self, fid):
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:744")
     except Exception as exc:
-        qcv_log(f"PDV {fid}: incomplete v5 overlay restore: {exc}", 'PDV/LOAD', 'WARNING')
+        qcv_log(f"PDV {fid}: incomplete overlay restore: {exc}", 'PDV/LOAD', 'WARNING')
 
     try:
         _camera_restore_plugin_settings(self, saved.get('settings') or {})
     except Exception as exc:
         qcv_log(f"PDV {fid}: incomplete v5 settings restore: {exc}", 'PDV/LOAD', 'WARNING')
 
-    # The top theme selector is project-global; never change it per viewpoint.
+
     try:
         mv = getattr(self, '_multiview', None)
         multiview_active = bool(mv is not None and mv.has_viewers())
-        # Multi-View keeps the heavy scene caches shared. Overlay keys already
-        # contain the complete camera/settings/style signature and geometry keys
-        # contain camera position/FOV/layer revision/quality.
+
+
         if not multiview_active:
             getattr(self, '_overlay_cache', {}).clear()
             getattr(self, '_geom_cache', {}).clear()
@@ -770,13 +1351,13 @@ def _camera_restore_visual_state(self, fid):
         self._refresh_preview_and_viewer()
     except Exception:
         try:
-            self.render_preview()
+            self._request_live_preview()
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:765")
     self._camera_last_visual_restore_fid = int(fid)
-    self._camera_last_visual_restore_summary = (
-        f"QCALVIEW v5 state restored ({len(restored)} layers; project base theme unchanged)"
-    )
+    self._camera_last_visual_restore_summary = tr(
+        "QCALVIEW v6 visual state restored (%1 layers)"
+    ).replace("%1", str(len(restored)))
     qcv_log(f"PDV {fid}: {self._camera_last_visual_restore_summary}", 'PDV/LOAD', 'SUCCESS')
     if was_legacy:
         try:
@@ -881,7 +1462,11 @@ def _camera_feature_value(layer, feat, canonical_name, default=None):
         if not actual or actual not in feat.fields().names():
             return default
         val = feat[actual]
-        return default if val in (None, "") else val
+        if val is None or val == NULL or val == '':
+            return default
+        if isinstance(val, str) and val.strip().lower() in ('null', 'none'):
+            return default
+        return val
     except Exception:
         return default
 
@@ -914,7 +1499,6 @@ def _camera_pick_state_value(state, key, fallback):
     except Exception:
         val = None
     return fallback if val in (None, "") else val
-
 
 
 def _camera_read_photo_metadata(path):
@@ -1010,9 +1594,9 @@ def _camera_update_title(self, label=None):
         base = "QCALVIEW"
         clean = str(label or "").strip()
         if clean:
-            self.setWindowTitle(tr(f"{base} — {clean}"))
+            self.setWindowTitle(f"{base} — {clean}")
             if hasattr(self, 'lbl_current_pdv'):
-                self.lbl_current_pdv.setText(tr(f"Viewpoint&nbsp;<b>{clean}</b>"))
+                self.lbl_current_pdv.setText(clean)
         else:
             self.setWindowTitle(tr(base))
             if hasattr(self, 'lbl_current_pdv'):
@@ -1041,7 +1625,7 @@ def _camera_default_state(self):
         'qcv_vfov': float(self.d_vfov.value()),
         'qcv_ahf': 1 if self.cb_auto_hfov.isChecked() else 0,
         'qcv_alt': float(self.d_camheight.value()) if hasattr(self, 'd_camheight') else 1.7,
-        'qcv_altabs': 0,
+        'qcv_altabs': int(bool(self.cb_alt_absolute.isChecked())) if hasattr(self, 'cb_alt_absolute') else 0,
         'qcv_ofh': float(self.spin_off_h.value()),
         'qcv_ofv': float(self.spin_off_v.value()),
         'qcv_ofmd': int(self.cmb_off_mode.currentIndex()),
@@ -1054,7 +1638,7 @@ def _camera_default_state(self):
     stored = getattr(self, '_camera_point_defaults', None) or {}
     if stored:
         defaults.update(stored)
-    defaults['qcv_alt'] = float(defaults.get('qcv_alt', 1.7) or 1.7)
+    defaults['qcv_alt'] = float(defaults.get('qcv_alt', 1.7))
     return defaults
 
 
@@ -1104,7 +1688,7 @@ def _camera_resolve_title(self, layer, feat):
             except Exception: val = None
         if val not in (None, ''):
             return str(val).strip()
-    return f"Viewpoint {int(feat.id())}"
+    return tr("Viewpoint %1").replace("%1", str(int(feat.id())))
 
 
 def _camera_list_label(self, layer, feat):
@@ -1180,8 +1764,15 @@ def _camera_connect_layer_runtime_signals(self, layer):
 
 
 def _camera_on_layer_changed(self, layer):
+    drafts_by_layer = getattr(self, '_camera_drafts_by_layer', {})
+    previous = getattr(self, '_camera_bound_layer', None)
+    if previous is not None and previous.isValid():
+        drafts_by_layer[previous.id()] = getattr(self, '_camera_drafts', {})
+    self._camera_drafts_by_layer = drafts_by_layer
+    self._camera_drafts = drafts_by_layer.setdefault(layer.id(), {}) if layer is not None else {}
     self._camera_current_fid = None
-    self._camera_drafts = {}
+    self._camera_last_loaded_fid = None
+    self._camera_last_loaded_layer_id = None
     _camera_connect_layer_runtime_signals(self, layer)
     _camera_warn_if_non_metric_project(self, notify=False)
     self._camera_refresh_field_combos(layer)
@@ -1244,7 +1835,8 @@ def _camera_refresh_field_combos(self, layer=None):
                     combo.blockSignals(False)
                 except Exception as _qcv_exc:
                     _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:809")
-    _camera_set_status(self, f"Camera layer ready: {layer.name()} ({layer.featureCount()} points approximately).")
+    _camera_set_status(self, tr("Camera layer ready: %1 (%2 points approximately).")
+                       .replace("%1", layer.name()).replace("%2", str(layer.featureCount())))
 
 
 def _camera_refresh_feature_list(self, autoload=None):
@@ -1294,11 +1886,14 @@ def _camera_refresh_feature_list(self, autoload=None):
     combo.blockSignals(True)
     combo.clear()
     for _sort_key, label, fid in sorted(features, key=lambda x: x[0]):
-        combo.addItem(tr(label), fid)
+        combo.addItem(label, fid)
     combo.blockSignals(False)
 
     if combo.count() <= 0:
         self._camera_current_fid = None
+        self._camera_last_loaded_fid = None
+        self._camera_last_loaded_layer_id = None
+        self._activate_schematic_view()
         _camera_set_status(self, 'No viewpoint found in the camera layer (is a QGIS filter active?).', "#aa6600")
         _camera_update_title(self, "")
         try:
@@ -1307,30 +1902,30 @@ def _camera_refresh_feature_list(self, autoload=None):
             _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:870")
         return
 
-    preferred_fid = selected_ids[0] if selected_ids else prev_fid
+    preferred_fid = prev_fid if prev_fid is not None else (selected_ids[0] if len(selected_ids) == 1 else None)
     idx = combo.findData(int(preferred_fid)) if preferred_fid is not None else -1
     if idx < 0:
         idx = 0
     combo.blockSignals(True)
     combo.setCurrentIndex(idx)
     combo.blockSignals(False)
-    try:
-        self._camera_current_fid = int(combo.itemData(idx))
-    except Exception:
-        self._camera_current_fid = None
-
-    if autoload:
+    fid = int(combo.itemData(idx))
+    loaded = getattr(self, '_camera_last_loaded_fid', None)
+    loaded_layer = getattr(self, '_camera_last_loaded_layer_id', None)
+    if autoload or fid != loaded or layer.id() != loaded_layer:
         self._camera_on_feature_changed(idx)
     else:
+        self._camera_current_fid = fid
         feat = _camera_current_feature(self)
         if feat is None:
             _camera_update_title(self, "")
             return
         title = _camera_resolve_title(self, layer, feat)
         img_path = _camera_feature_image_path(self, layer, feat)
-        suffix = 'image specified' if img_path else 'schematic view'
+        suffix = tr('Image specified' if img_path else 'Schematic view')
         _camera_update_title(self, title)
-        _camera_set_status(self, f"Current viewpoint: {title} — {suffix}.", "#666" if img_path else "#aa6600")
+        message = tr("Current viewpoint: %1 — %2.").replace("%1", title).replace("%2", suffix)
+        _camera_set_status(self, message, "#666" if img_path else "#aa6600")
         try:
             self._sync_pdv_qml()
         except Exception as _qcv_exc:
@@ -1341,7 +1936,6 @@ def _camera_refresh_feature_list(self, autoload=None):
             self.viewer.update_info()
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:906")
-
 
 
     try:
@@ -1363,10 +1957,10 @@ def _camera_select_combo_feature_by_fid(self, fid, autoload=True):
     combo.blockSignals(True)
     combo.setCurrentIndex(idx)
     combo.blockSignals(False)
-    self._camera_current_fid = int(fid)
     if autoload:
         self._camera_on_feature_changed(idx)
     else:
+        self._camera_current_fid = int(fid)
         try:
             self._sync_pdv_qml()
         except Exception as _qcv_exc:
@@ -1379,28 +1973,28 @@ def _camera_select_layer_feature(self, fid):
     return
 
 
+def _camera_open_selected(self):
+    layer = _camera_layer(self)
+    selected = layer.selectedFeatureIds() if layer is not None else []
+    if len(selected) != 1:
+        _camera_set_status(self, 'Select one point in the viewpoint layer.', '#b36b00')
+        return
+    if not _camera_select_combo_feature_by_fid(self, selected[0], autoload=True):
+        _camera_set_status(self, 'The selected point is absent from the viewpoint list.', '#b36b00')
+
+
 def _camera_on_layer_selection_changed(self, *args):
     if getattr(self, '_camera_sync_guard', False):
         return
     layer = _camera_layer(self)
-    if layer is None:
+    selected = layer.selectedFeatureIds() if layer is not None else []
+    if len(selected) != 1 or int(selected[0]) == _camera_current_fid(self):
         return
-    try:
-        selected = [int(fid) for fid in layer.selectedFeatureIds()]
-    except Exception:
-        selected = []
-    if not selected:
-        return
-    prev = getattr(self, '_camera_sync_guard', False)
     self._camera_sync_guard = True
     try:
-        _camera_select_combo_feature_by_fid(self, int(selected[0]), autoload=True)
-        try:
-            layer.removeSelection()
-        except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:964")
+        _camera_select_combo_feature_by_fid(self, selected[0], autoload=True)
     finally:
-        self._camera_sync_guard = prev
+        self._camera_sync_guard = False
 
 
 def _camera_on_layer_subset_changed(self, *args):
@@ -1431,7 +2025,6 @@ def _camera_on_layer_data_changed(self, *args):
             fid = int(args[0])
             field_index = int(args[1])
             field_name = str(layer.fields().field(field_index).name()).lower()
-
 
 
             if field_name == 'qcv_uid' or 'qcv_fov_' in field_name:
@@ -1475,14 +2068,30 @@ def _resolve_image_path(layer, raw_path):
 
 
 def _camera_set_live_enabled(self, enabled):
-    self._camera_live_enabled = bool(enabled)
+    enabled = bool(enabled)
+    self._camera_live_enabled = enabled
     try:
         if getattr(self, 'viewer', None) and getattr(self.viewer, '_chk_live', None):
             self.viewer._chk_live.blockSignals(True)
-            self.viewer._chk_live.setChecked(bool(enabled))
+            self.viewer._chk_live.setChecked(enabled)
             self.viewer._chk_live.blockSignals(False)
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1024")
+    if not enabled:
+
+        for name in ('debounce', '_hq_render_timer', '_style_refresh_timer', '_camera_live_refresh_timer'):
+            try:
+                timer = getattr(self, name, None)
+                if timer is not None:
+                    timer.stop()
+            except Exception as _qcv_exc:
+                _qcv_suppress(_qcv_exc, f"core/_camera_layer_ops.py:live-stop:{name}")
+        return
+
+    try:
+        _camera_refresh_current_view(self, force=True)
+    except Exception as _qcv_exc:
+        _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:live-enable-refresh")
 
 
 def _camera_on_geometry_changed(self, fid, *args):
@@ -1540,6 +2149,9 @@ def _camera_live_refresh_current(self):
 
 def _camera_refresh_current_view(self, force=False):
 
+    if (not bool(force) and not bool(getattr(self, '_camera_live_enabled', False))
+            and not bool(getattr(self, '_processing_runtime', False))):
+        return
     try:
         getattr(self, '_overlay_cache', {}).clear()
         getattr(self, '_geom_cache', {}).clear()
@@ -1590,7 +2202,6 @@ def _camera_feature_image_path(self, layer, feat):
         draft = None
 
 
-
     if isinstance(draft, dict) and draft.get('qcv_img') not in (None, ''):
         candidates.append(draft.get('qcv_img'))
 
@@ -1607,7 +2218,6 @@ def _camera_feature_image_path(self, layer, feat):
                 candidates.append(val)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1117")
-
 
 
     for fld in ('photo', 'image', 'img', 'path', 'file'):
@@ -1679,10 +2289,8 @@ def _camera_load_photo_from_path(self, path):
         self._camera_last_photo_meta = photo_meta
 
     if multiview_active:
-        # Scaled photo bases are keyed by photo path and geometry/render caches are
-        # already keyed by camera, size, layer revision and quality. Keep them
-        # across terminal swaps. If the file was re-read, remove only stale scaled
-        # entries for that path rather than flushing the shared scene.
+
+
         if cached is None:
             try:
                 for key in list(getattr(self, '_base_cache', {}).keys()):
@@ -1745,6 +2353,7 @@ def _camera_load_photo_from_path(self, path):
 
 
 def _camera_state_from_feature(self, layer, feat, photo_meta=None):
+    from ._utils_ops import _photo_covers_full_sphere
 
     defaults = _camera_default_state(self)
     photo_meta = photo_meta or {}
@@ -1758,6 +2367,10 @@ def _camera_state_from_feature(self, layer, feat, photo_meta=None):
     auto_hfov = int(_camera_feature_value(layer, feat, 'qcv_ahf', defaults.get('qcv_ahf', 1)) or 0)
 
     proj_default = _camera_projection_from_meta(photo_meta, defaults.get('qcv_proj'))
+    projection = _camera_feature_value(layer, feat, 'qcv_proj', proj_default)
+    full_flag = _camera_feature_value(layer, feat, 'qcv_360', None)
+    if full_flag is None:
+        full_flag = _photo_covers_full_sphere(photo_meta) or defaults.get('qcv_360', 0)
     img_w = photo_meta.get('ImageWidth') if img_w in (None, '') else img_w
     img_h = photo_meta.get('ImageHeight') if img_h in (None, '') else img_h
 
@@ -1785,15 +2398,15 @@ def _camera_state_from_feature(self, layer, feat, photo_meta=None):
 
     state = {
         'qcv_mode': _camera_feature_view_mode(self, layer, feat),
-        'qcv_proj': _camera_feature_value(layer, feat, 'qcv_proj', proj_default),
-        'qcv_360': int(_camera_feature_value(layer, feat, 'qcv_360', defaults.get('qcv_360', 0)) or 0),
+        'qcv_proj': projection,
+        'qcv_360': int(full_flag or 0),
         'qcv_yaw': _normalize_azimuth_360(_camera_feature_value(layer, feat, 'qcv_yaw', defaults.get('qcv_yaw', 0.0)) or 0.0),
         'qcv_pitch': float(_camera_feature_value(layer, feat, 'qcv_pitch', defaults.get('qcv_pitch', 0.0)) or 0.0),
         'qcv_roll': float(_camera_feature_value(layer, feat, 'qcv_roll', defaults.get('qcv_roll', 0.0)) or 0.0),
         'qcv_hfov': float(_camera_feature_value(layer, feat, 'qcv_hfov', defaults.get('qcv_hfov', 60.0)) or 60.0),
         'qcv_vfov': float(_camera_feature_value(layer, feat, 'qcv_vfov', defaults.get('qcv_vfov', 40.0)) or 40.0),
         'qcv_ahf': auto_hfov,
-        'qcv_alt': float(_camera_feature_value(layer, feat, 'qcv_alt', z_geom if z_geom is not None else alt_default) or (z_geom if z_geom is not None else alt_default)),
+        'qcv_alt': float(_camera_feature_value(layer, feat, 'qcv_alt', z_geom if z_geom is not None else alt_default) if _camera_feature_value(layer, feat, 'qcv_alt', None) not in (None, NULL, '') else (z_geom if z_geom is not None else alt_default)),
         'qcv_altabs': int(_camera_feature_value(layer, feat, 'qcv_altabs', 0) or 0),
         'qcv_ofh': float(_camera_feature_value(layer, feat, 'qcv_ofh', defaults.get('qcv_ofh', 0.0)) or 0.0),
         'qcv_ofv': float(_camera_feature_value(layer, feat, 'qcv_ofv', defaults.get('qcv_ofv', 0.0)) or 0.0),
@@ -1832,10 +2445,13 @@ def _camera_apply_state(self, state):
             _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1297")
     try:
         proj = str(state.get('qcv_proj', self.cmb_proj.currentText()) or self.cmb_proj.currentText())
+        proj = 'EQUIRECT' if proj.upper() == 'EQUIRECTANGULAR' else proj.upper()
         idx = self.cmb_proj.findText(proj)
         if idx >= 0:
             self.cmb_proj.setCurrentIndex(idx)
         proj_upper = str(proj).strip().upper()
+        self._set_projection_fov_limits(proj_upper)
+        self._last_projection_ui = proj_upper
         full_equirect = bool(
             proj_upper in ('EQUIRECT', 'EQUIRECTANGULAR')
             and int(_camera_pick_state_value(state, 'qcv_360', 0) or 0)
@@ -1846,8 +2462,12 @@ def _camera_apply_state(self, state):
         self.d_pitch.setValue(float(_camera_pick_state_value(state, 'qcv_pitch', self.d_pitch.value())))
         self.d_roll.setValue(float(_camera_pick_state_value(state, 'qcv_roll', self.d_roll.value())))
         self.cb_auto_hfov.setChecked(bool(int(_camera_pick_state_value(state, 'qcv_ahf', 1) or 0)))
-        self.d_hfov.setValue(float(_camera_pick_state_value(state, 'qcv_hfov', self.d_hfov.value())))
-        self.d_vfov.setValue(float(_camera_pick_state_value(state, 'qcv_vfov', self.d_vfov.value())))
+        hfov = 360.0 if full_equirect else float(_camera_pick_state_value(state, 'qcv_hfov', self.d_hfov.value()))
+        vfov = 180.0 if full_equirect else float(_camera_pick_state_value(state, 'qcv_vfov', self.d_vfov.value()))
+        self.d_hfov.setValue(hfov)
+        self.d_vfov.setValue(vfov)
+        self.d_hfov.setEnabled(not full_equirect)
+        self.d_vfov.setEnabled(not full_equirect)
         self.d_camheight.setValue(float(_camera_pick_state_value(state, 'qcv_alt', self.d_camheight.value())))
         self.cb_alt_absolute.setChecked(bool(int(_camera_pick_state_value(state, 'qcv_altabs', 0) or 0)))
         self.spin_off_h.setValue(float(_camera_pick_state_value(state, 'qcv_ofh', self.spin_off_h.value())))
@@ -1868,10 +2488,13 @@ def _camera_apply_state(self, state):
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1333")
     try:
+        self._schedule_absolute_altitude_status()
+    except (AttributeError, TypeError):
+        logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
+    try:
         self._toggle_hfov_enable(self.cb_auto_hfov.isChecked())
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1337")
-
 
 
     try:
@@ -1882,6 +2505,8 @@ def _camera_apply_state(self, state):
             self.d_vfov.setEnabled(not full_equirect)
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1348")
+    if not getattr(self, '_multiview_background_render', False):
+        self._update_ui_summary()
 
 
 def _camera_collect_ui_state(self):
@@ -1895,7 +2520,7 @@ def _camera_collect_ui_state(self):
         'qcv_vfov': float(self.d_vfov.value()),
         'qcv_ahf': 1 if self.cb_auto_hfov.isChecked() else 0,
         'qcv_alt': float(self.d_camheight.value()),
-        'qcv_altabs': int(bool(self.cb_alt_absolute.isChecked())),
+        'qcv_altabs': 1 if self.cb_alt_absolute.isChecked() else 0,
         'qcv_ofh': float(self.spin_off_h.value()),
         'qcv_ofv': float(self.spin_off_v.value()),
         'qcv_ofmd': int(self.cmb_off_mode.currentIndex()),
@@ -1949,7 +2574,19 @@ def _camera_load_current_feature(self, auto=False):
         _camera_update_title(self, "")
         return
 
+    previous = (getattr(self, '_camera_last_loaded_layer_id', None),
+                getattr(self, '_camera_last_loaded_fid', None))
+    switched = previous != (str(layer.id()), int(feat.id()))
+    if switched and not getattr(self, '_multiview_background_render', False):
+        self.preview.setText(tr('Updating viewpoint preview…'))
+        self.last_preview = None
+        if not getattr(self, '_multiview_internal_render', False):
+            self.overlay_image = None
+            if getattr(self, 'viewer', None) is not None:
+                self.viewer.clear_overlay()
+
     self._camera_loading_feature = True
+    photo_error = None
     try:
         view_mode = _camera_feature_view_mode(self, layer, feat)
         self._camera_current_view_mode = view_mode
@@ -1967,13 +2604,18 @@ def _camera_load_current_feature(self, auto=False):
                 try:
                     photo_meta = _camera_load_photo_from_path(self, path) or {}
                 except Exception as e:
-                    if not auto:
-                        QMessageBox.warning(self, tr('QCALVIEW'), tr(f"Unable to load image:\n{e}"))
+                    photo_error = str(e)
+                    path = None
             else:
                 photo_meta = dict(getattr(self, '_camera_last_photo_meta', {}) or {})
+        if path:
             self._camera_current_photo_path = path
+            if switched and not getattr(self, '_multiview_background_render', False):
+                thumbnail = self.image.scaled(
+                    self.preview.size(), QC.Qt_AspectRatioMode_KeepAspectRatio,
+                    QC.Qt_TransformationMode_SmoothTransformation)
+                self.preview.setPixmap(QPixmap.fromImage(thumbnail))
         else:
-
 
 
             try:
@@ -1995,6 +2637,7 @@ def _camera_load_current_feature(self, auto=False):
         _camera_apply_state(self, state)
         try:
             self._camera_last_loaded_fid = int(feat.id())
+            self._camera_last_loaded_layer_id = str(layer.id())
         except Exception:
             self._camera_last_loaded_fid = None
         title = _camera_resolve_title(self, layer, feat)
@@ -2006,9 +2649,6 @@ def _camera_load_current_feature(self, auto=False):
     finally:
         self._camera_loading_feature = False
 
-    # The first QML sync above occurs while the feature-loading guard is active.
-    # Run it once more after loading so the live FOV geometry and current-PDV
-    # styling are updated immediately, without waiting for a camera control change.
     try:
         self._sync_pdv_qml()
     except Exception as _qcv_exc:
@@ -2021,38 +2661,32 @@ def _camera_load_current_feature(self, auto=False):
     try:
         if getattr(self, 'viewer', None):
             if path:
-                try:
-                    cur = getattr(getattr(self.viewer, '_pix', None), 'pixmap', lambda: None)()
-                    cur = cur if cur is not None else None
-                    needs_image = (cur is None) or cur.isNull()
-                except Exception:
-                    needs_image = True
-                if needs_image:
-                    self.viewer.update_image(path)
+                if not getattr(self, '_multiview_internal_render', False):
+                    self.viewer.update_image(self.image)
             else:
                 try:
                     self.viewer.update_image(self._make_schematic_base(
                         int(self.spin_w.value()), int(self.spin_h.value()), for_export=False))
                 except Exception as _qcv_exc:
                     _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1489")
-            # During a Multi-View context switch overlay_image still belongs
-            # to the previously active terminal until the coordinator restores the
-            # selected viewer snapshot (or renders it).  Copying it here is what
-            # caused V2/V3/V4 to display the previous viewpoint's overlay on click.
+
+
             if not bool(getattr(self, '_multiview_internal_render', False)):
                 ov = getattr(self, 'overlay_image', None) or getattr(self, 'overlay_path', None)
-                if ov is not None:
+                if not switched and ov is not None:
                     self.viewer.update_overlay(ov)
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1494")
-    status = f"Viewpoint loaded: {title}"
+    status = tr("Viewpoint loaded: %1").replace("%1", title)
     mode_now = _camera_normalize_view_mode(getattr(self, '_camera_current_view_mode', view_mode))
     if path:
         status += f" — {os.path.basename(path)}"
+    elif photo_error is not None:
+        status += " — " + tr("Unable to load image:\n%1").replace("%1", photo_error)
     elif mode_now == 'PHOTO':
-        status += " — associated photo not found: temporary schematic display"
+        status += " — " + tr("Associated photo not found. Displaying a schematic view.")
     else:
-        status += " — schematic view (without photo)"
+        status += " — " + tr("Schematic view (without photo)")
     try:
         if int(getattr(self, '_camera_last_visual_restore_fid', -999999)) == int(feat.id()):
             vs = str(getattr(self, '_camera_last_visual_restore_summary', '') or '')
@@ -2060,7 +2694,10 @@ def _camera_load_current_feature(self, auto=False):
                 status += f" — {vs}"
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1509")
-    _camera_set_status(self, status, "#2b6" if path else ("#b36b00" if mode_now == 'PHOTO' else "#386a8a"))
+    color = "#2b6" if path else "#b36b00" if mode_now == 'PHOTO' else "#386a8a"
+    if photo_error is not None:
+        color = "#b33"
+    _camera_set_status(self, status, color)
 
 
 def _camera_make_storable_image_path(layer, path):
@@ -2118,7 +2755,6 @@ def _camera_write_source_fields(self, mode, image_path=None, silent=False):
     stored = None
     if mode == 'PHOTO' and image_path:
         stored = _camera_make_storable_image_path(layer, image_path)
-
 
 
     fields_to_write = [('qcv_mode', mode)]
@@ -2366,39 +3002,65 @@ def _camera_save_feature_by_fid(self, fid, silent=False):
     state['qcv_upd'] = datetime.now().isoformat(timespec='seconds')
 
     started = False
-    if not layer.isEditable():
+    already_editing = bool(layer.isEditable())
+    if not already_editing:
         try:
             started = bool(layer.startEditing())
         except Exception:
             started = False
+        if not started:
+            _camera_set_status(self, f'Cannot start editing the viewpoint layer for {title}.', '#b33')
+            return False
 
-    changed = False
+    failed_fields = []
+    writes = 0
     prev_write = getattr(self, '_camera_internal_write', False)
     self._camera_internal_write = True
     try:
+        names = layer.fields().names()
         for key, value in state.items():
             name = _camera_field_name(layer, key)
-            if name not in layer.fields().names():
+            if name not in names:
                 continue
+            idx = layer.fields().indexOf(name)
             try:
-                idx = layer.fields().indexOf(name)
                 write_value = NULL if (key == 'qcv_img' and value in (None, '')) else value
-                ok = layer.changeAttributeValue(fid, idx, write_value)
-                changed = bool(ok) or changed
-            except Exception as _qcv_exc:
-                _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1805")
-        if started:
+                if bool(layer.changeAttributeValue(fid, idx, write_value)):
+                    writes += 1
+                else:
+                    failed_fields.append(name)
+            except Exception as exc:
+                failed_fields.append(name)
+                qcv_log(f'PDV {fid}: cannot update {name}: {exc}', 'PDV/SAVE', 'WARNING')
+        if started and not failed_fields:
             try:
-                changed = bool(layer.commitChanges()) or changed
-            except Exception as _qcv_exc:
-                _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1810")
+                committed = bool(layer.commitChanges())
+            except Exception as exc:
+                committed = False
+                qcv_log(f'PDV {fid}: commit failed: {exc}', 'PDV/SAVE', 'CRITICAL')
+        elif started:
+            committed = False
+        else:
+
+
+            committed = True
     finally:
         self._camera_internal_write = prev_write
 
+    if failed_fields or not committed:
+        detail = ', '.join(failed_fields[:5]) if failed_fields else '; '.join(layer.commitErrors()[:3])
+        qcv_log(f'PDV {fid}: parameters NOT committed ({detail})', 'PDV/SAVE', 'CRITICAL')
+        _camera_set_status(self, f'Viewpoint {title}: write failed; {detail}', '#b33')
+
+        return False
+
     drafts.pop(fid, None)
     self._camera_drafts = drafts
-    if changed and not silent:
-        _camera_set_status(self, f"Parameters saved for {title}.", "#2b6")
+    if not silent:
+        if already_editing:
+            _camera_set_status(self, f'{title}: values updated in QGIS edit buffer; commit layer edits to persist.', '#b36b00')
+        else:
+            _camera_set_status(self, f'Parameters committed for {title}.', '#2b6')
 
     try:
         update_fov = getattr(self, '_qcv_fov_update_feature', None)
@@ -2414,7 +3076,7 @@ def _camera_save_feature_by_fid(self, fid, silent=False):
         self._sync_pdv_qml()
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_camera_layer_ops.py:1824")
-    return changed
+    return bool(not already_editing and committed and not failed_fields)
 
 
 def _camera_save_current_feature(self):
@@ -2423,17 +3085,24 @@ def _camera_save_current_feature(self):
         _camera_set_status(self, 'No viewpoint to save.', "#aa6600")
         return
     _camera_capture_current_draft(self, feat.id())
-    _camera_save_feature_by_fid(self, int(feat.id()), silent=False)
+    parameters_saved = _camera_save_feature_by_fid(self, int(feat.id()), silent=False)
     try:
-        ok_state = _camera_capture_visual_state(self, int(feat.id()))
+
+
+        ok_state = _camera_capture_visual_state(self, int(feat.id()), preserve_overrides=False)
         title = _camera_resolve_title(self, _camera_layer(self), feat)
         summary = str(getattr(self, '_camera_last_visual_capture_summary', '') or '')
-        if ok_state:
-            _camera_set_status(self, f"Parameters and {summary} for {title}.", "#2b6")
+        if ok_state and parameters_saved:
+            _camera_set_status(self, f'Parameters and {summary} for {title}. Save the QGIS project to keep the visual state on disk.', '#2b6')
+        elif ok_state:
+            _camera_set_status(self, f'Visual state saved for {title}, but camera attributes are NOT committed.', '#b36b00')
         else:
-            _camera_set_status(self, f"Parameters saved for {title}, but {summary}.", "#b36b00")
-    except Exception:
-        _camera_set_status(self, 'Settings saved, but the visual state could not be captured.', "#b36b00")
+            _camera_set_status(self, f'Viewpoint {title}: visual state NOT saved ({summary}).', '#b33')
+        return bool(ok_state and parameters_saved)
+    except Exception as exc:
+        qcv_log(f'Viewpoint save failed: {exc}', 'PDV/SAVE', 'CRITICAL')
+        _camera_set_status(self, 'Viewpoint save FAILED; inspect QCALVIEW logs.', '#b33')
+        return False
 
 
 def _camera_on_feature_changed(self, *_):
@@ -2481,12 +3150,13 @@ def _camera_on_feature_changed(self, *_):
     path = _camera_feature_image_path(self, layer, feat)
     _camera_update_title(self, title)
     if path:
-        source_txt, color = 'image specified', '#666'
+        source_txt, color = tr('Image specified'), '#666'
     elif mode == 'PHOTO':
-        source_txt, color = 'photo not found', '#b36b00'
+        source_txt, color = tr('Photo not found'), '#b36b00'
     else:
-        source_txt, color = 'schematic view', '#386a8a'
-    _camera_set_status(self, f"Current viewpoint: {title} — {source_txt}.", color)
+        source_txt, color = tr('Schematic view'), '#386a8a'
+    message = tr("Current viewpoint: %1 — %2.").replace("%1", title).replace("%2", source_txt)
+    _camera_set_status(self, message, color)
     self._camera_load_current_feature(auto=True)
     try:
         if getattr(self, 'viewer', None):

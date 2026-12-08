@@ -55,7 +55,7 @@ class CacheLevel:
 class SmartCacheManager(QObject):
 
 
-    cache_cleared = pyqtSignal(str)  
+    cache_cleared = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -151,7 +151,6 @@ class SmartCacheManager(QObject):
             msg.append(f"{level}: {s['hits']} hits, {s['misses']} misses "
                       f"({s['hit_rate']:.1f}% hit rate), size={s['size']}")
         QgsMessageLog.logMessage(tr('\n'.join(msg)), "FMV_Photo", QC.Qgis_MessageLevel_Info)
-
 
 
     @staticmethod
