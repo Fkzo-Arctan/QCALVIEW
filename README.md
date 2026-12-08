@@ -1,6 +1,6 @@
 # QCALVIEW 40.60
 
-**Visual simulation & geomatics for QGIS — ArcTan°**
+**Visual simulation & geomatics for QGIS - ArcTan°**
 
 QCALVIEW is an open-source plugin for photographic viewpoint calibration and projection of georeferenced vector and raster layers into an observer-based view. It supports rectilinear, cylindrical and equirectangular projections, terrain and surface occlusion, schematic visualisation and image export.
 
