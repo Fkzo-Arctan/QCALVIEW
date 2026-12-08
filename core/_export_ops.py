@@ -1,5 +1,6 @@
 from ._exceptions import qcv_suppress_exception as _qcv_suppress
 from ._i18n import tr
+from ._log import qcv_log
 from ._compat import QC, dialog_exec
 import os, math, json, re, pathlib, functools, itertools, typing, csv, shutil, tempfile
 from qgis.PyQt import QtCore, QtGui, QtWidgets
