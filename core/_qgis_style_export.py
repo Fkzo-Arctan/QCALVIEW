@@ -1,9 +1,5 @@
-"""One-shot QCALVIEW -> QGIS cartographic style translation.
 
-This module deliberately does not depend on QCALVIEW's photographic renderer.
-It converts the current LayerStyle into a native QGIS renderer and stores it as
-an independent named style on the source vector layer.
-"""
+
 
 from __future__ import annotations
 
@@ -79,7 +75,7 @@ def _darken(color, factor=145):
 
 
 def _style_width_mm(sty):
-    """Translate QCALVIEW's screen-oriented line width to a sane map style width."""
+
     try:
         width = float(getattr(sty, "width", 2.0) or 2.0)
     except Exception:
@@ -212,11 +208,9 @@ def _svg_marker(plugin_dir, definition, fallback_color, size_mm=5.0):
 
 
 def _layer_extent_area_m2(layer):
-    """Cheap approximate layer footprint area in square meters.
 
-    Used only to keep cartographic repeated markers responsive. The estimate may
-    overstate the real polygon area, which is intentional for a performance guard.
-    """
+
+
     try:
         rect = layer.extent()
         if rect is None or rect.isNull() or rect.isEmpty():
@@ -245,26 +239,21 @@ def _layer_extent_area_m2(layer):
 
 
 def _performance_safe_tree_pattern(layer, marker, fallback_color, spacing):
-    """Return a responsive marker/spacing pair for polygon tree populations.
 
-    A dense PointPatternFill made from SVGs can freeze the QGIS canvas on large
-    polygon layers. QCALVIEW therefore keeps the semantics (individual trees)
-    but caps the approximate number of repeated markers aggressively and uses a lightweight
-    cartographic tree marker for very large footprints.
-    """
+
+
     spacing = max(0.25, float(spacing))
     area = _layer_extent_area_m2(layer)
     estimated = area / max(0.0625, spacing * spacing) if area > 0.0 else 0.0
 
-    # Keep the pattern itself bounded. The estimate intentionally uses the layer
-    # extent, so this is conservative for sparse/multipart polygon layers.
+
     if estimated > 1800.0 and area > 0.0:
         spacing = max(spacing, math.sqrt(area / 1800.0))
         estimated = area / max(0.0625, spacing * spacing)
 
     if estimated > 600.0:
-        # A simple marker is dramatically cheaper than hundreds or thousands of SVG renders,
-        # while still reading cartographically as a tree population.
+
+
         marker = _simple_marker(
             fallback_color,
             _darken(fallback_color),
@@ -396,9 +385,8 @@ def _tree_symbol(sty, layer, plugin_dir, definition):
 
 
 def _fence_line_symbol(sty, definition):
-    # Cartographic fence colors follow the common QCALVIEW style controls:
-    # line color for rails/outline, fill color for posts. The legacy AVR
-    # fence_color parameter is deliberately not allowed to override them.
+
+
     line_color = _color(getattr(sty, "color", QColor("#4a4a4a")), QColor("#4a4a4a"))
     fill_color = _color(getattr(sty, "fill_color", line_color), line_color)
     spacing = _clamp(_parameter_value(sty, definition, "post_spacing_m", 3.0), 0.25, 500.0)
@@ -480,7 +468,7 @@ def _pv_symbol(sty, layer, definition, symbol_id):
 
 
 def build_qgis_symbol(sty, plugin_dir):
-    """Builds a native QGIS symbol for the supplied QCALVIEW LayerStyle."""
+
     layer = getattr(sty, "layer", None)
     if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
         return None, None, ""
@@ -520,11 +508,9 @@ def _existing_label_settings(layer):
 
 
 def _apply_labels_from_style(layer, sty):
-    """Apply manual QCALVIEW label settings to the QGIS layer.
 
-    When ``use_qgis_labels`` is true, the layer's existing labeling is deliberately
-    left untouched. This mirrors the QCALVIEW editor semantics.
-    """
+
+
     if bool(getattr(sty, "use_qgis_labels", True)):
         return
 
@@ -539,7 +525,7 @@ def _apply_labels_from_style(layer, sty):
     label_text = str(getattr(sty, "label_text", "") or "").strip()
     label_field = str(getattr(sty, "label_field", "") or "").strip()
     if label_text:
-        # QCALVIEW manual text is literal text. Use a quoted QGIS expression.
+
         settings.fieldName = "'" + label_text.replace("'", "''") + "'"
         settings.isExpression = True
     elif label_field:
@@ -557,8 +543,7 @@ def _apply_labels_from_style(layer, sty):
     except Exception:
         fmt = QgsTextFormat()
 
-    # Preserve an existing font family/style when available; QCALVIEW currently
-    # exposes size/color but no separate font-family control.
+
     try:
         existing_font = fmt.font()
         if existing_font is None:
@@ -625,74 +610,75 @@ def _apply_style_state_to_layer(layer, renderer, sty):
 
 
 def _install_named_style(layer, renderer, style_name, sty):
-    """Install/update a named style without deleting/recreating existing styles.
 
-    Avoiding temporary styles and remove/add cycles is important because QGIS map
-    themes keep references to layer style names. Mutating the current named style
-    in place leaves the native map-theme selector stable.
-    """
     manager = layer.styleManager()
     if manager is None:
-        _apply_style_state_to_layer(layer, renderer, sty)
-        layer.triggerRepaint()
-        return True, ""
-
+        return False, tr('QGIS style manager is unavailable.')
+    previous = str(manager.currentStyle())
+    original = QgsMapLayerStyle()
+    original.readFromLayer(layer)
     try:
-        names = {str(n) for n in manager.styles()}
-    except Exception:
-        names = set()
-
-    if style_name in names:
-        try:
+        original_names = {str(n) for n in manager.styles()}
+    except Exception as exc:
+        return False, str(exc)
+    created = False
+    succeeded = False
+    error = ''
+    previous_target = None
+    try:
+        if style_name in original_names:
             if not bool(manager.setCurrentStyle(style_name)):
-                return False, tr("Unable to activate the existing QCALVIEW style.")
+                raise RuntimeError(tr('Unable to activate the existing QCALVIEW style.'))
+            previous_target = QgsMapLayerStyle()
+            previous_target.readFromLayer(layer)
             _apply_style_state_to_layer(layer, renderer, sty)
-        except Exception as exc:
-            return False, str(exc)
-    else:
-        original = QgsMapLayerStyle()
-        original.readFromLayer(layer)
-        try:
+        else:
             _apply_style_state_to_layer(layer, renderer, sty)
             exported = QgsMapLayerStyle()
             exported.readFromLayer(layer)
-        except Exception as exc:
-            try:
-                original.writeToLayer(layer)
-            except Exception as _qcv_exc:
-                _qcv_suppress(_qcv_exc, "core/_qgis_style_export.py:662")
-            return False, str(exc)
-        try:
             original.writeToLayer(layer)
-        except Exception as exc:
-            return False, str(exc)
-        try:
             if not bool(manager.addStyle(style_name, exported)):
-                return False, tr('Unable to create the named QCALVIEW style.')
+                raise RuntimeError(tr('Unable to create the named QCALVIEW style.'))
+            created = True
             if not bool(manager.setCurrentStyle(style_name)):
-                return False, tr('The QCALVIEW style was created but could not be activated.')
-        except Exception as exc:
-            return False, str(exc)
+                raise RuntimeError(tr('The QCALVIEW style was created but could not be activated.'))
+        succeeded = True
+    except Exception as exc:
+        error = str(exc)
+    finally:
+        if not succeeded:
 
+
+            try:
+                if previous_target is not None:
+
+
+                    if str(manager.currentStyle()) != style_name:
+                        manager.setCurrentStyle(style_name)
+                    previous_target.writeToLayer(layer)
+                if previous in {str(n) for n in manager.styles()}:
+                    manager.setCurrentStyle(previous)
+                original.writeToLayer(layer)
+                if created and style_name not in original_names:
+                    manager.removeStyle(style_name)
+            except Exception as exc:
+                _qcv_suppress(exc, 'core/_qgis_style_export.py:rollback_native_style')
+    if not succeeded:
+        return False, error
     try:
         layer.triggerRepaint()
-    except Exception as _qcv_exc:
-        _qcv_suppress(_qcv_exc, "core/_qgis_style_export.py:679")
+    except Exception as exc:
+        _qcv_suppress(exc, 'core/_qgis_style_export.py:style_repaint')
     try:
         QgsProject.instance().setDirty(True)
-    except Exception as _qcv_exc:
-        _qcv_suppress(_qcv_exc, "core/_qgis_style_export.py:project_dirty")
-    return True, ""
-
+    except Exception as exc:
+        _qcv_suppress(exc, 'core/_qgis_style_export.py:style_project_dirty')
+    return True, ''
 
 def apply_qcalview_style_to_qgis(sty, plugin_dir):
-    """Applies one QCALVIEW layer style to QGIS as an independent named style.
 
-    Returns ``(ok, message, style_name)``. No automatic synchronization is
-    established: this function only performs the explicit one-shot conversion.
-    Map-theme updates are deliberately handled by the QCALVIEW UI through QGIS
-    native theme APIs, so this module remains independent from theme selection.
-    """
+
+
     layer = getattr(sty, "layer", None)
     if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
         return False, tr('The vector layer is not valid.'), ""

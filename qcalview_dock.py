@@ -1,9 +1,10 @@
+import logging
 from .core._exceptions import qcv_suppress_exception as _qcv_suppress
 from .core._i18n import tr, translate_designer_shell
 from .core._log import qcv_log
 from .core._compat import QC, dialog_exec
-import os, json, math, html
-from qgis.PyQt.QtCore import Qt, QSize, QPoint, QTimer, QElapsedTimer, QRect, pyqtSignal, QSettings
+import os, json, math, html, sys
+from qgis.PyQt.QtCore import Qt, QSize, QPoint, QTimer, QElapsedTimer, QRect, pyqtSignal, QSettings, qVersion
 from qgis.PyQt import uic
 from qgis.PyQt.QtGui import QImage, QPainter, QPen, QColor, QPixmap, QFont, QIcon
 from qgis.PyQt.QtWidgets import (
@@ -26,7 +27,7 @@ from .ui.widgets import CollapsibleBox
 from .core._cache_manager import SmartCacheManager
 from .core._adaptive_render import AdaptiveRenderScheduler
 from .core._profiler import get_profiler
-from .core._release import PUBLIC_ADVANCED_TOOLS_LIMITED
+from .core._release import PLUGIN_VERSION, PUBLIC_ADVANCED_TOOLS_LIMITED
 from .core._multiview import MultiViewCoordinator
 from .core._vertical_reference import (
     configured_vertical_crs, raster_vertical_crs, vertical_comparison,
@@ -38,8 +39,8 @@ def _settings_key(*parts):
 
     return "/".join(parts)
 
-_SHOW_EXPERIMENTAL_SETTING = _settings_key(
-    "QCALVIEW", "ui", "show" + "_experimental" + "_tools"
+_SHOW_MODULES_SETTING = _settings_key(
+    "QCALVIEW", "ui", "show_modules_tab"
 )
 
 class ClickableLabel(QLabel):
@@ -84,45 +85,15 @@ class AzimuthSpinBox(QDoubleSpinBox):
             super().stepBy(steps)
 
 
-class TerrainSamplingSpinBox(QDoubleSpinBox):
-    """Fine terrain steps with practical presets; custom typed values remain valid."""
-    PRESETS = (0.5, 1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0,
-               50.0, 100.0, 150.0, 200.0, 500.0, 1000.0, 2000.0)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setRange(0.5, 2000.0)
-        self.setDecimals(2)
-        self.setSingleStep(0.5)
-        self.setKeyboardTracking(False)
-        self.setValue(25.0)
-        self.setSuffix(tr(' m'))
-        self.setToolTip(tr('Terrain grid spacing: 0.5, 1, 2, 2.5, 5 m and larger. '
-                           'Use the arrows for presets or enter a custom value. '
-                           'Small spacing over large areas can be expensive.'))
-
-    def stepBy(self, steps):
-        # Arrows traverse the useful resolutions instead of only adding 0.5 m.
-        import bisect
-        steps = int(steps)
-        if not steps:
-            return
-        value = float(self.value())
-        presets = self.PRESETS
-        if steps > 0:
-            index = bisect.bisect_right(presets, value + 1e-9)
-            index = min(len(presets) - 1, index + steps - 1)
-        else:
-            index = bisect.bisect_left(presets, value - 1e-9) - 1
-            index = max(0, index + steps + 1)
-        self.setValue(presets[index])
-
-
 class QCalViewDock(QDockWidget):
-    def __init__(self, iface):
+    def __init__(self, iface, processing_runtime=False, module_manager=None):
         super().__init__("QCALVIEW", iface.mainWindow())
         self.iface = iface
+        self._processing_runtime = bool(processing_runtime)
         self._plugin_dir = os.path.dirname(__file__)
+        from .modules.module_manager import ModuleManager
+        self._addon_manager = module_manager if module_manager is not None else ModuleManager(self._plugin_dir)
+        self._addon_launchers = []
         self._qcalview_icon_path = os.path.join(
             self._plugin_dir, "resources", "icons", "qcalview_icon.png"
         )
@@ -135,8 +106,26 @@ class QCalViewDock(QDockWidget):
         self.setWindowIcon(QIcon(self._qcalview_icon_path))
         self.setObjectName("QCALVIEWDock")
         self.setAllowedAreas(QC.Qt_DockWidgetArea_AllDockWidgetAreas)
-        self.setFeatures(QC.QDockWidget_DockWidgetFeature_DockWidgetClosable | QC.QDockWidget_DockWidgetFeature_DockWidgetMovable | QC.QDockWidget_DockWidgetFeature_DockWidgetFloatable)
-        self.setFloating(True)
+
+
+        self._qcv_qt6111_dock_guard = (
+            sys.platform == 'win32' and str(qVersion()) == '6.11.1'
+        )
+        features = (
+            QC.QDockWidget_DockWidgetFeature_DockWidgetClosable
+            | QC.QDockWidget_DockWidgetFeature_DockWidgetFloatable
+        )
+        if not self._qcv_qt6111_dock_guard:
+            features |= QC.QDockWidget_DockWidgetFeature_DockWidgetMovable
+        self.setFeatures(features)
+        if self._qcv_qt6111_dock_guard:
+            qcv_log(
+                'Qt 6.11.1 / Windows detected: dock drag disabled to avoid '
+                'Qt native floating-tab-group crash.',
+                'PLUGIN', 'WARNING'
+            )
+
+
         self.resize(780, 980)
         self.setMinimumSize(280, 240)
         self.photo_path = None
@@ -149,10 +138,8 @@ class QCalViewDock(QDockWidget):
         self._base_cache = {}
         self._z_cache = {}
         self._overlay_cache = {}
-        # Temporary QGIS layer-tree visibility owned by the raster-drape UI.
-        # The original layer + parent-group checked states are restored when the
-        # selected drape raster changes, the sync option is disabled, draping is
-        # disabled, or QCALVIEW closes.
+
+
         self._drape_qgis_visibility_snapshot = None
         self._drape_qgis_visibility_layer_id = None
         try:
@@ -216,10 +203,10 @@ class QCalViewDock(QDockWidget):
         self._vm_pick = None
         try:
             canvas = self.iface.mapCanvas()
-            self._rb_dir = QgsRubberBand(canvas, False)  
+            self._rb_dir = QgsRubberBand(canvas, False)
             self._rb_dir.setWidth(2)
             self._rb_dir.setColor(QColor(0, 180, 255, 200))
-            self._rb_fov = QgsRubberBand(canvas, True)   
+            self._rb_fov = QgsRubberBand(canvas, True)
             self._rb_fov.setWidth(1)
             self._rb_fov.setColor(QColor(0, 180, 255, 60))
             self._rb_fov.setFillColor(QColor(0, 180, 255, 40))
@@ -271,9 +258,9 @@ class QCalViewDock(QDockWidget):
         self.d_sensorw.setVisible(False)
         self.cb_auto_hfov = QCheckBox(tr('Auto HFOV (optical metadata)')); self.cb_auto_hfov.setChecked(True)
         self.d_camheight = QDoubleSpinBox(); self.d_camheight.setRange(-12000.0, 30000.0); self.d_camheight.setDecimals(2); self.d_camheight.setValue(1.7); self.d_camheight.setSuffix(tr(" m"))
-        self.cb_alt_absolute = QCheckBox(tr('Absolute alt.'))
+        self.cb_alt_absolute = QCheckBox(tr('Alt. absolue'))
         self.cb_alt_absolute.setChecked(False)
-        self.cb_alt_absolute.setToolTip(tr('Interpret Alt./Z as absolute camera elevation in the selected vertical CRS. No datum transformation is applied.'))
+        self.cb_alt_absolute.setToolTip(tr('Interprète Alt./Z comme la cote absolue de la caméra dans le SCR vertical configuré. Aucune conversion de datum n’est appliquée.'))
         self.lbl_alt_ref_status = QLabel('')
         self.lbl_alt_ref_status.setWordWrap(True)
         self.lbl_alt_ref_status.setVisible(False)
@@ -437,6 +424,11 @@ class QCalViewDock(QDockWidget):
         self.btn_cam_prev = QPushButton(tr("◀"))
         self.btn_cam_next = QPushButton(tr("▶"))
         self.btn_cam_load = QPushButton(tr('Load point'))
+        self.btn_cam_selected = QPushButton(tr('Open selected viewpoint'))
+        self.cmb_camera.setObjectName('qcalview_camera_layer')
+        self.cmb_cam_feature.setObjectName('qcalview_viewpoint')
+        self.btn_cam_load.setObjectName('qcalview_load_viewpoint')
+        self.btn_cam_selected.setObjectName('qcalview_open_selected_viewpoint')
         self.btn_cam_save = QPushButton(tr('Save parameters + state'))
         self.btn_cam_fields = QPushButton(tr('Create QCALVIEW fields'))
         self.btn_cam_source_auto = QPushButton(tr('Photo from field'))
@@ -474,7 +466,13 @@ class QCalViewDock(QDockWidget):
         self.btn_cam_source_schema.setToolTip(tr('Detach the photograph for this viewpoint and save a schematic view.'))
         f2.addRow(tr(self.cb_cam_show_all))
         self.btn_cam_save.setToolTip(tr('Saves camera parameters and the viewpoint visual state: layers, styles, opacities, rules/categories, theme and QCALVIEW settings.'))
-        f2.addRow(tr('Synchronization'), _compact_row(self.btn_cam_load, self.btn_cam_fields))
+        f2.addRow(tr('Synchronization'), _compact_row(self.btn_cam_load, self.btn_cam_selected, self.btn_cam_fields))
+        from .core._camera_trials import duplicate_viewpoint, move_trial_on_map
+        trial_copy = QPushButton(tr('Duplicate as trial…'))
+        trial_move = QPushButton(tr('Move trial on map'))
+        trial_copy.clicked.connect(lambda: duplicate_viewpoint(self))
+        trial_move.clicked.connect(lambda: move_trial_on_map(self))
+        f2.addRow(tr('Viewpoint trials'), _compact_row(trial_copy, trial_move))
         f2.addRow(tr(self.lbl_cam_status))
         self.grp_camera_layer.setContentLayout(f2)
         self.tab_camera_layout.addWidget(self.grp_camera_layer)
@@ -495,25 +493,25 @@ class QCalViewDock(QDockWidget):
         fn.addRow(tr(row_nav_opts))
         fn.addRow(tr(self.lbl_nav_state))
         self.tab_camera_layout.addWidget(g_nav)
-        self.grp_exp = CollapsibleBox(tr('Experimental Tools'), checked=False)
+        self.grp_exp = CollapsibleBox(tr('Modules'), checked=False)
         content_exp = QWidget()
         fe = QFormLayout(content_exp)
-        self.cb_show_experimental = QCheckBox(tr('Show experimental modules'))
-        self.cb_show_experimental.setChecked(self._read_bool_setting(_SHOW_EXPERIMENTAL_SETTING, False))
-        self.lbl_exp_status = QLabel(tr('Experimental modules remain hidden by default.'))
+        self.cb_show_modules = QCheckBox(tr('Afficher le panneau Modules'))
+        self.cb_show_modules.setChecked(self._read_bool_setting(_SHOW_MODULES_SETTING, True))
+        self.lbl_exp_status = QLabel(tr('Le panneau Modules peut être affiché ou masqué depuis les options.'))
         self.lbl_exp_status.setStyleSheet("color:#666;")
-        fe.addRow(tr(self.cb_show_experimental))
+        fe.addRow(tr(self.cb_show_modules))
         fe.addRow(tr(self.lbl_exp_status))
         self.grp_exp.setContentLayout(fe)
         self.tab_camera_layout.addWidget(self.grp_exp)
-        self.grp_exp.setVisible(False)  
-        self.lbl_experimental_notice = QLabel(
-            tr('QCALVIEW 40.22 — Some optional tools remain under active development. Their behaviour and interface may still change.')
+        self.grp_exp.setVisible(False)
+        self.lbl_modules_notice = QLabel(
+            tr('Fonctions intégrées et modules complémentaires indépendants.')
         )
-        self.lbl_experimental_notice.setWordWrap(True)
-        self.lbl_experimental_notice.setStyleSheet("color:#666; padding:4px 2px 8px 2px;")
-        self.tab_gcp_layout.addWidget(self.lbl_experimental_notice)
-        self.gcps = []  
+        self.lbl_modules_notice.setWordWrap(True)
+        self.lbl_modules_notice.setStyleSheet("color:#666; padding:4px 2px 8px 2px;")
+        self.tab_gcp_layout.addWidget(self.lbl_modules_notice)
+        self.gcps = []
         self._adding_gcp_uv = None
         self._gcp_markers = []
         self._maptool_backup = None
@@ -547,11 +545,11 @@ class QCalViewDock(QDockWidget):
         fg.addRow(tr(hb))
         fg.addRow(tr(row_params))
         fg.addRow(tr(self.btn_solve))
-        self.lbl_gcp_dev = QLabel(tr('Experimental module for assisted calibration and camera-parameter solving.'))
+        self.lbl_gcp_dev = QLabel(tr('Calibration assistée à partir de points de contrôle.'))
         self.lbl_gcp_dev.setStyleSheet("color:#666;")
         fg.addRow(tr(self.lbl_gcp_dev))
         self.grp_gcp.setContentLayout(fg)
-        self.grp_monoplot = CollapsibleBox(tr('Interactive monoplotting (experimental)'), checked=False)
+        self.grp_monoplot = CollapsibleBox(tr('Monoplotting interactif'), checked=False)
         fm = QFormLayout(self.grp_monoplot)
         self.btn_monoplot_map = QPushButton(tr('Reference from map'))
         self.btn_monoplot_image = QPushButton(tr('Query terrain from image'))
@@ -567,6 +565,64 @@ class QCalViewDock(QDockWidget):
         self.grp_monoplot.setContentLayout(fm)
         self.tab_gcp_layout.addWidget(self.grp_monoplot)
         self.tab_gcp_layout.addWidget(self.grp_gcp)
+
+
+        self._addon_launch_container = self._ui_root.findChild(QWidget, 'qcvAddonLaunchers')
+        self.btn_modules_exp = self._ui_root.findChild(QPushButton, 'btn_manage_addons')
+        if self._addon_launch_container is None or self.btn_modules_exp is None:
+            raise RuntimeError('Section modules absente de ui/qcalview_dock.ui')
+        self._addon_launch_layout = self._addon_launch_container.layout()
+        if self._addon_launch_layout is None:
+            raise RuntimeError('Le placeholder qcvAddonLaunchers doit posséder un layout.')
+        self.btn_modules_exp.clicked.connect(self.open_module_manager_dialog)
+        self.btn_collections = self._ui_root.findChild(QPushButton, 'btnManageCollections')
+        if self.btn_collections is not None:
+            self.btn_collections.clicked.connect(self.open_collections_dialog)
+        self._addon_manager.on_refresh(self._refresh_addon_launchers)
+        self._refresh_addon_launchers()
+
+        self.grp_photo_digitize = CollapsibleBox(tr('Numérisation géoréférencée depuis la photo'), checked=False)
+        dig_form = QFormLayout(self.grp_photo_digitize)
+        self.cmb_photo_digitize = QComboBox()
+        self.cmb_photo_digitize.addItem(tr('Point au sol'), 'point')
+        self.cmb_photo_digitize.addItem(tr('Ligne au sol'), 'line')
+        self.cmb_photo_digitize.addItem(tr('Polygone au sol'), 'polygon')
+        self.cmb_photo_digitize.addItem(tr('Entourer / localiser un objet'), 'locate')
+        dig_form.addRow(tr('Géométrie'), self.cmb_photo_digitize)
+        self.spin_photo_digitize_step = QDoubleSpinBox()
+        self.spin_photo_digitize_step.setRange(0.5, 25.0)
+        self.spin_photo_digitize_step.setDecimals(1)
+        self.spin_photo_digitize_step.setSingleStep(0.5)
+        self.spin_photo_digitize_step.setValue(2.0)
+        self.spin_photo_digitize_step.setSuffix(tr(' m'))
+        self.spin_photo_digitize_step.setToolTip(tr('Pas de recherche de la première intersection avec le MNT. Le MNT est celui de l’onglet Relief.'))
+        dig_form.addRow(tr('Pas d’intersection au sol'), self.spin_photo_digitize_step)
+        self.btn_photo_digitize_start = QPushButton(tr('Tracer sur la photo'))
+        self.btn_photo_digitize_undo = QPushButton(tr('Annuler sommet'))
+        self.btn_photo_digitize_finish = QPushButton(tr('Terminer tracé'))
+        self.btn_photo_digitize_locate = QPushButton(tr('Localiser sur le canevas'))
+        self.btn_photo_digitize_create = QPushButton(tr('Créer une couche QGIS éditable'))
+        self.btn_photo_digitize_find = QPushButton(tr('Chercher polygones SIG proches (20 m)'))
+        self.btn_photo_digitize_stop = QPushButton(tr('Effacer et arrêter'))
+        dig_form.addRow(_compact_row(self.btn_photo_digitize_start, self.btn_photo_digitize_undo))
+        dig_form.addRow(_compact_row(self.btn_photo_digitize_finish, self.btn_photo_digitize_locate))
+        dig_form.addRow(self.btn_photo_digitize_create)
+        dig_form.addRow(self.btn_photo_digitize_find)
+        dig_form.addRow(self.btn_photo_digitize_stop)
+        self.lbl_photo_digitize = QLabel(tr('la caméra déjà calibrée sert à tracer des géométries (point, ligne, polygone) par intersection avec le MNT. Affiner dans QGIS sur orthophoto.'))
+        self.lbl_photo_digitize.setWordWrap(True)
+        dig_form.addRow(self.lbl_photo_digitize)
+        self.grp_photo_digitize.setContentLayout(dig_form)
+        self.tab_gcp_layout.addWidget(self.grp_photo_digitize)
+        from .modules.photo_digitize.controller import PhotoDigitizeController
+        self._photo_digitize = PhotoDigitizeController(self, self.lbl_photo_digitize, self.spin_photo_digitize_step)
+        self.btn_photo_digitize_start.clicked.connect(lambda: self._photo_digitize.activate(self.cmb_photo_digitize.currentData()))
+        self.btn_photo_digitize_undo.clicked.connect(self._photo_digitize.undo)
+        self.btn_photo_digitize_finish.clicked.connect(self._photo_digitize.finish)
+        self.btn_photo_digitize_locate.clicked.connect(self._photo_digitize.locate)
+        self.btn_photo_digitize_create.clicked.connect(self._photo_digitize.create)
+        self.btn_photo_digitize_find.clicked.connect(lambda *_: self._photo_digitize.select_nearby_polygons(20.0))
+        self.btn_photo_digitize_stop.clicked.connect(self._photo_digitize.stop)
         self.btn_add_gcp.clicked.connect(self._start_add_gcp)
         self.btn_del_gcp.clicked.connect(self._delete_gcp)
         self.btn_clear_gcp.clicked.connect(self._clear_gcps)
@@ -600,11 +656,14 @@ class QCalViewDock(QDockWidget):
         self.lbl_dem_required.setWordWrap(True)
         self.lbl_dem_required.setStyleSheet("font-weight:600; color:#a35a00;")
         self.cb_use_dem_z = QCheckBox(tr('Use DEM/DSM for elevations (camera + objects)'))
-        self.cb_use_dem_z.setChecked(False)
+        self.cb_use_dem_z.setChecked(True)
+        self.cb_use_dem_z.setToolTip(tr('Applies to cameras with relative heights and ground-positioned objects. Absolute Z values keep their datum.'))
         self.combo_relief_mode = QComboBox()
-        self.combo_relief_mode.addItems(tr(['None', 'Transparent (occluding)', "Opaque", "Wireframe", "Ridgelines", "Skyline"]))
+        from .core._relief_modes import MODES
+        for mode, title in MODES:
+            self.combo_relief_mode.addItem(tr(title), mode)
         self.combo_relief_mode.setCurrentIndex(0)
-        self.spin_dem_step = TerrainSamplingSpinBox()
+        self.spin_dem_step = QDoubleSpinBox(); self.spin_dem_step.setRange(0.5, 2000.0); self.spin_dem_step.setDecimals(1); self.spin_dem_step.setSingleStep(0.5); self.spin_dem_step.setValue(25.0); self.spin_dem_step.setSuffix(tr(" m")); self.spin_dem_step.setToolTip(tr("Visible grid spacing in metres. The new depth-occluded wireframe uses screen-resolution-aware DEM ray sampling, without allocating a full kilometre-wide grid."))
         self.btn_dem_color = QPushButton(tr('Relief color…')); self._dem_color = QColor(255, 255, 0, 220)
         self.spin_dem_width = QSpinBox(); self.spin_dem_width.setRange(1, 6); self.spin_dem_width.setValue(1)
         self.spin_dem_alpha = QSpinBox(); self.spin_dem_alpha.setRange(0, 255); self.spin_dem_alpha.setValue(220); self.spin_dem_alpha.setVisible(False)
@@ -619,9 +678,24 @@ class QCalViewDock(QDockWidget):
         self.d_earth_radius_km.setToolTip(tr('Body radius used for curvature correction. Advanced setting: Settings > Variables.'))
         self.d_earth_radius_km.setVisible(False)
         form_dem.addRow(tr('DEM/DSM raster'), self.cmb_dem)
-        self.cb_dem_show_all_rasters = QCheckBox(tr('Show all rasters'))
+
+        self.cb_occ_separate = QCheckBox(tr('Separate MNS/DSM for terrain occlusion'))
+        self.cb_occ_separate.setChecked(False)
+        self.cb_occ_separate.setToolTip(tr('The positioning DEM sets ground elevations. The optional masking DSM supplies surface elevations for occlusion.'))
+        self.cmb_occ_dem = QgsMapLayerComboBox()
+        self.cmb_occ_dem.setFilters(QC.QgsMapLayerProxyModel_Filter_RasterLayer)
+        try:
+            self.cmb_occ_dem.setAllowEmptyLayer(True)
+            self.cmb_occ_dem.setLayer(None)
+        except (AttributeError, RuntimeError):
+            pass
+        self.cmb_occ_dem.setEnabled(False)
+        form_dem.addRow('', self.cb_occ_separate)
+        form_dem.addRow(tr('Masking MNS (optional)'), self.cmb_occ_dem)
+        self.cb_occ_separate.toggled.connect(self.cmb_occ_dem.setEnabled)
+        self.cb_dem_show_all_rasters = QCheckBox(tr('Afficher tous les rasters (y compris non altimétriques)'))
         self.cb_dem_show_all_rasters.setChecked(False)
-        self.cb_dem_show_all_rasters.setToolTip(tr('Shows all rasters, including multiband imagery. By default, all georeferenced single-band numeric rasters are offered.'))
+        self.cb_dem_show_all_rasters.setToolTip(tr('Affiche aussi les rasters multibandes ou non numériques. Pour les altitudes, sélectionnez de préférence un raster numérique monobande.'))
         form_dem.addRow("", self.cb_dem_show_all_rasters)
         form_dem.addRow("", self.lbl_dem_required)
         form_dem.addRow(tr(self.cb_use_dem_z))
@@ -630,7 +704,7 @@ class QCalViewDock(QDockWidget):
         self.cb_relief_specific_pdv.setToolTip(tr('By default, the DEM and relief mode are shared by all viewpoints. Enable this option only to override the relief mode for the current viewpoint.'))
         form_dem.addRow("", self.cb_relief_specific_pdv)
         form_dem.addRow(tr('Relief mode'), self.combo_relief_mode)
-        form_dem.addRow(tr('Sampling'), self.spin_dem_step)
+        form_dem.addRow(tr('Grid spacing'), self.spin_dem_step)
         form_dem.addRow(tr(self.cb_curvature))
         self._form_dem = form_dem
         hsty = QHBoxLayout(); hsty.addWidget(self.btn_dem_color); hsty.addWidget(QLabel(tr('Width'))); hsty.addWidget(self.spin_dem_width)
@@ -646,7 +720,7 @@ class QCalViewDock(QDockWidget):
         self.cb_drape_rasters.setToolTip(tr('The local raster layer is rendered with its QGIS symbology, then draped over the DEM/DSM mesh.'))
         fdrape.addRow(tr(self.cb_drape_rasters))
         self.cmb_drape_raster = QgsMapLayerComboBox(); self.cmb_drape_raster.setFilters(QC.QgsMapLayerProxyModel_Filter_RasterLayer)
-        # Backward-compatibility alias; only one draped raster is currently supported.
+
         self.cmb_drape_raster_1 = self.cmb_drape_raster
         try:
             self.cmb_drape_raster.setAllowEmptyLayer(True, tr('— No local raster —'))
@@ -677,21 +751,17 @@ class QCalViewDock(QDockWidget):
         self.grp_drape_rasters.setContentLayout(fdrape)
         self.tab_layers_layout.addWidget(self.grp_drape_rasters)
 
-        self.combo_wire_mode = QComboBox()
-        self.combo_wire_mode.addItem(tr('Full wireframe'), 0)
-        self.combo_wire_mode.addItem(tr('Top edges'), 2)
-        self.combo_wire_mode.setCurrentIndex(1)
-        self.lbl_wire_mode = QLabel(tr('Wireframe mode'))
-        form_dem.addRow(tr(self.lbl_wire_mode), self.combo_wire_mode)
         self.cb_show_dem = QCheckBox(tr("_legacy_show_dem")); self.cb_show_dem.setChecked(False); self.cb_show_dem.setVisible(False)
         self.cb_transparent_topo = QCheckBox(tr("_legacy_transparent_topo")); self.cb_transparent_topo.setChecked(False); self.cb_transparent_topo.setVisible(False)
         self.cb_draw_skyline = QCheckBox(tr("_legacy_draw_skyline")); self.cb_draw_skyline.setChecked(False); self.cb_draw_skyline.setVisible(False)
         self.cb_draw_ridgelines = QCheckBox(tr("_legacy_draw_ridgelines")); self.cb_draw_ridgelines.setChecked(False); self.cb_draw_ridgelines.setVisible(False)
-        self.cb_occ_terrain = QCheckBox(tr("_legacy_occ_terrain")); self.cb_occ_terrain.setChecked(False); self.cb_occ_terrain.setVisible(False)
+        self.cb_occ_terrain = QCheckBox(tr('Terrain occlusion'))
+        self.cb_occ_terrain.setToolTip(tr('Objects behind the terrain are hidden, even when no terrain is drawn.'))
+        form_dem.insertRow(form_dem.rowCount() - 1, self.cb_occ_terrain)
         self.cb_skyline_fill = QCheckBox(tr("_legacy_sky_fill")); self.cb_skyline_fill.setChecked(False); self.cb_skyline_fill.setVisible(False)
         self.grp_dem.setContentLayout(form_dem)
         self._relief_grid_layout.addWidget(self.grp_dem, 0, 0)
-        self.grp_skyline = CollapsibleBox("Skyline / ridgelines", checked=True)
+        self.grp_skyline = CollapsibleBox(tr('Terrain outlines'), checked=True)
         content_sky = QWidget()
         fs = QFormLayout(content_sky)
         self.spin_ridge_count = QSpinBox(); self.spin_ridge_count.setRange(1, 5); self.spin_ridge_count.setValue(1); self.spin_ridge_count.setVisible(False)
@@ -702,8 +772,9 @@ class QCalViewDock(QDockWidget):
         self.spin_sky_width = self.spin_dem_width
         self.cb_sky_dashed = QCheckBox(tr('Dashed skyline'))
         self.spin_sky_fill_alpha = QSpinBox(); self.spin_sky_fill_alpha.setRange(0, 255); self.spin_sky_fill_alpha.setValue(255); self.spin_sky_fill_alpha.setVisible(False)
-        fs.addRow(tr('Minimum radial gap for ridgelines'), self.d_ridge_gap)
-        fs.addRow(tr('Ridgeline angular threshold'), self.d_ridge_prom)
+        self.d_ridge_gap.hide()
+        self.lbl_ridge_sensitivity = QLabel(tr('Relief break sensitivity (°)'))
+        fs.addRow(self.lbl_ridge_sensitivity, self.d_ridge_prom)
         fs.addRow(tr(self.cb_sky_dashed))
         self.grp_skyline.setContentLayout(fs)
         form_dem.addRow(tr(self.grp_skyline))
@@ -712,12 +783,16 @@ class QCalViewDock(QDockWidget):
         fo = QFormLayout(content_occ)
         self.cb_occ_layers = QCheckBox(tr("_legacy_occ_layers")); self.cb_occ_layers.setChecked(False); self.cb_occ_layers.setVisible(False)
         self.d_az_step = QDoubleSpinBox(); self.d_az_step.setRange(0.1, 5.0); self.d_az_step.setDecimals(2); self.d_az_step.setValue(0.5); self.d_az_step.setSuffix(tr(" °"))
-        self.d_rad_step = QDoubleSpinBox(); self.d_rad_step.setRange(0.5, 500.0); self.d_rad_step.setDecimals(2); self.d_rad_step.setValue(50.0); self.d_rad_step.setSuffix(tr(" m"))
+        self.d_rad_step = QDoubleSpinBox(); self.d_rad_step.setRange(1.0, 500.0); self.d_rad_step.setDecimals(1); self.d_rad_step.setValue(50.0); self.d_rad_step.setSuffix(tr(" m"))
         self.d_eps = QDoubleSpinBox(); self.d_eps.setRange(0.0, 1.0); self.d_eps.setDecimals(2); self.d_eps.setValue(0.20); self.d_eps.setSuffix(tr(" °"))
+        self.d_occ_near_radius = QDoubleSpinBox(); self.d_occ_near_radius.setRange(0.0, 1500.0); self.d_occ_near_radius.setDecimals(0); self.d_occ_near_radius.setValue(300.0); self.d_occ_near_radius.setSuffix(tr(' m'))
+        self.d_occ_near_step = QDoubleSpinBox(); self.d_occ_near_step.setRange(0.5, 25.0); self.d_occ_near_step.setDecimals(1); self.d_occ_near_step.setValue(2.0); self.d_occ_near_step.setSuffix(tr(' m'))
         self.cb_occ_objects = QCheckBox(tr('Inter-object occlusion (legacy panorama)')); self.cb_occ_objects.setChecked(True); self.cb_occ_objects.setVisible(False)
         self.cb_transparent_objects = QCheckBox(tr('Force all layers transparent (legacy global mode)')); self.cb_transparent_objects.setChecked(False)
         self.cb_debug_no_occ = QCheckBox(tr('Debug mode: ignore all occlusion')); self.cb_debug_no_occ.setChecked(False)
         self.cb_show_guides = QCheckBox(tr('Show FOV guides & axes')); self.cb_show_guides.setChecked(False)
+        fo.addRow(tr('Near-field masking radius'), self.d_occ_near_radius)
+        fo.addRow(tr('Near-field masking step'), self.d_occ_near_step)
         fo.addRow(tr(self.cb_occ_objects))
         fo.addRow(tr(self.cb_transparent_objects))
         fo.addRow(tr(self.cb_debug_no_occ))
@@ -731,7 +806,7 @@ class QCalViewDock(QDockWidget):
         fo.addRow(tr(self.cb_enable_profiler))
         fo.addRow(tr(self.btn_profiler_report))
         self.tab_gcp_layout.addWidget(self.grp_occ)
-        self.grp_calib = CollapsibleBox(tr('Projection grid / azimuth ruler (experimental)') if PUBLIC_ADVANCED_TOOLS_LIMITED else tr('3D guides (experimental)'), checked=False)
+        self.grp_calib = CollapsibleBox(tr('Grille de projection / règle azimutale') if PUBLIC_ADVANCED_TOOLS_LIMITED else tr('Guides 3D'), checked=False)
         content_calib = QWidget()
         calib_v = QVBoxLayout(content_calib)
         self.cb_calib_enable = QCheckBox(tr('Enable calibration grid/cube'))
@@ -803,11 +878,18 @@ class QCalViewDock(QDockWidget):
         self.cb_draw_2p5d.setChecked(True)
         self.cb_force_horizontal_25d = QCheckBox(tr('Force 2.5D volumes horizontal'))
         self.cb_force_horizontal_25d.setChecked(True)
-        self.txt_hfield = QLineEdit('height')
+        self.txt_hfield = QLineEdit('')
         self.d_hdefault = QDoubleSpinBox(); self.d_hdefault.setRange(0.0, 500.0); self.d_hdefault.setValue(3.0); self.d_hdefault.setSuffix(tr(" m"))
         fh.addRow(tr(self.cb_draw_2p5d))
         fh.addRow(tr(self.cb_force_horizontal_25d))
         fh.addRow(tr('Height field (if available) '), self.txt_hfield)
+        self.txt_hfield.setPlaceholderText(tr('No field: use the default height'))
+        self.lbl_height_field_warning = QLabel('')
+        self.lbl_height_field_warning.setWordWrap(True)
+        self.lbl_height_field_warning.setStyleSheet('color: #a14800; font-weight: 600;')
+        self.lbl_height_field_warning.setVisible(False)
+        fh.addRow(self.lbl_height_field_warning)
+        self.txt_hfield.textChanged.connect(self._update_height_field_warning)
         fh.addRow(tr('Default height'), self.d_hdefault)
         self.tab_layers_layout.addWidget(g_h)
         try:
@@ -826,10 +908,11 @@ class QCalViewDock(QDockWidget):
         self.btn_refresh_themes = self._tool_button('Refresh', "refresh.svg", 'Refresh the QGIS theme list')
         self.btn_apply_theme = QPushButton(tr('Reset this viewpoint to the base theme'))
         self.cb_theme_auto_sync = QCheckBox(tr('Follow base-theme changes'))
-        self.cb_theme_auto_sync.setToolTip(tr('Automatically reapply the selected theme when its definition changes'))
+        self.cb_theme_auto_sync.setChecked(False)
+        self.cb_theme_auto_sync.setToolTip(tr('Advanced opt-in: automatically reapply the selected theme when its definition changes. Disabled by default to avoid feedback between QGIS themes and QCALVIEW states.'))
         self.cb_theme_apply_to_qgis = QCheckBox(tr('Apply to QGIS too'))
         self.cb_theme_apply_to_qgis.setChecked(False)
-        self.cb_theme_apply_to_qgis.setToolTip(tr('When enabled, applying a theme in QCALVIEW also applies its visibility and styles to the QGIS map canvas. Vector layers manually added to QCALVIEW are also made visible in QGIS.'))
+        self.cb_theme_apply_to_qgis.setToolTip(tr('Advanced opt-in: applying a theme or QCALVIEW layer state also changes the QGIS canvas. Disabled by default to keep QGIS themes authoritative and avoid two-way synchronization side effects.'))
         hb_theme.addWidget(QLabel(tr('Base theme')))
         self.lbl_theme_in_layers = QLabel(tr('Selection in the upper cockpit'))
         self.lbl_theme_in_layers.setMinimumWidth(0)
@@ -980,20 +1063,22 @@ class QCalViewDock(QDockWidget):
             _qcv_suppress(_qcv_exc, "qcalview_dock.py:918")
         try:
             self._prepare_qgis_theme_combo_lazy()
-            self.cb_theme_auto_sync.setChecked(self._read_bool_setting('QCALVIEW/theme_auto_sync', False))
-            self.cb_theme_apply_to_qgis.setChecked(self._read_bool_setting('QCALVIEW/theme_apply_to_qgis', False))
+
+
+            self.cb_theme_auto_sync.setChecked(False)
+            self.cb_theme_apply_to_qgis.setChecked(False)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "qcalview_dock.py:924")
         self.btn_load.clicked.connect(self.load_photo)
         self.btn_view.clicked.connect(self.open_viewer)
         self.btn_settings.clicked.connect(self.open_settings_dialog)
         self.btn_fit_window.clicked.connect(self._fit_floating_window)
-        self.cmb_quality.currentIndexChanged.connect(self._clear_base_cache_and_render)
-        self.cb_lowlat.toggled.connect(self.render_preview)
-        self.cb_show_labels.toggled.connect(self.render_preview)
-        self.cb_auto_depth.toggled.connect(self.render_preview)
-        self.cmb_perf_budget.currentIndexChanged.connect(self.render_preview)
-        self.cb_block_heavy_layers.toggled.connect(self.render_preview)
+        self.cmb_quality.currentIndexChanged.connect(lambda *_: (self._base_cache.clear(), self._request_live_preview()))
+        self.cb_lowlat.toggled.connect(self._request_live_preview)
+        self.cb_show_labels.toggled.connect(self._request_live_preview)
+        self.cb_auto_depth.toggled.connect(self._request_live_preview)
+        self.cmb_perf_budget.currentIndexChanged.connect(self._request_live_preview)
+        self.cb_block_heavy_layers.toggled.connect(self._request_live_preview)
         self.btn_add_layer.clicked.connect(self.add_layer)
         self.btn_remove_layer.clicked.connect(self.remove_layer)
         self.btn_up.clicked.connect(self.move_up)
@@ -1003,9 +1088,9 @@ class QCalViewDock(QDockWidget):
         self.cmb_qgis_theme.currentIndexChanged.connect(self._on_qgis_theme_changed)
         self.btn_apply_theme.clicked.connect(self.apply_qgis_theme_to_overlays)
         self.cb_theme_auto_sync.toggled.connect(self._on_qgis_theme_auto_sync_toggled)
-        self.cb_theme_apply_to_qgis.toggled.connect(lambda v: self._settings.setValue('QCALVIEW/theme_apply_to_qgis', bool(v)))
+        self.cb_theme_apply_to_qgis.toggled.connect(self._on_qgis_theme_apply_to_qgis_toggled)
         self.btn_refresh.clicked.connect(self.refresh_now_full)
-        self.btn_refresh_top.clicked.connect(self._refresh_preview_and_viewer)
+        self.btn_refresh_top.clicked.connect(lambda *_: self._refresh_preview_and_viewer(force=True))
         self.btn_export_current.clicked.connect(self.export_current_composite)
         self.btn_export_overlay.clicked.connect(self.export_overlay)
         self.btn_export_legend.clicked.connect(self.export_legend)
@@ -1028,7 +1113,7 @@ class QCalViewDock(QDockWidget):
         self.cb_auto_hfov.toggled.connect(self._toggle_hfov_enable)
         self.cb_alt_absolute.toggled.connect(self._on_absolute_altitude_toggled)
         self.cb_alt_absolute.toggled.connect(self._camera_schedule_autosave)
-        self.cb_alt_absolute.toggled.connect(self.render_preview)
+        self.cb_alt_absolute.toggled.connect(self._request_live_preview)
         self.cb_alt_absolute.toggled.connect(self._schedule_absolute_altitude_status)
         self.d_camheight.valueChanged.connect(self._schedule_absolute_altitude_status)
         self.cmb_dem.layerChanged.connect(self._schedule_absolute_altitude_status)
@@ -1036,15 +1121,15 @@ class QCalViewDock(QDockWidget):
         try:
             QgsProject.instance().verticalCrsChanged.connect(self._schedule_absolute_altitude_status)
         except (AttributeError, TypeError):
-            pass
+            logging.getLogger(__name__).debug('Ignored recoverable exception', exc_info=True)
         self.btn_dem_color.clicked.connect(self._pick_dem_color)
         self.btn_dem_color.clicked.connect(self._project_relief_control_changed)
         self.cmb_camera.layerChanged.connect(self._on_camera_layer_changed)
         self.cmb_camera.layerChanged.connect(self._after_camera_layer_changed)
         self.cmb_camera.layerChanged.connect(self._camera_on_layer_changed)
         self.cmb_camera.layerChanged.connect(self._project_camera_layer_changed)
-        self.grp_calib.toggled.connect(self.render_preview)
-        self.cb_show_experimental.toggled.connect(self._toggle_experimental_ui)
+        self.grp_calib.toggled.connect(self._request_live_preview)
+        self.cb_show_modules.toggled.connect(self._toggle_modules_ui)
         self.cmb_cam_id_field.currentIndexChanged.connect(lambda *_: self._camera_refresh_feature_list(autoload=False))
         self.cmb_cam_label_field.currentIndexChanged.connect(lambda *_: self._camera_refresh_feature_list(autoload=False))
         self.cmb_cam_order_field.currentIndexChanged.connect(lambda *_: self._camera_refresh_feature_list(autoload=False))
@@ -1053,10 +1138,13 @@ class QCalViewDock(QDockWidget):
         self.cb_cam_auto_colors.toggled.connect(self._on_camera_auto_colors_toggle)
         self.cmb_orientation_step.currentIndexChanged.connect(self._on_orientation_step_changed)
         self.cmb_cam_feature.currentIndexChanged.connect(self._monoplot_on_pdv_changed)
+        self.cmb_cam_feature.currentIndexChanged.connect(self._photo_digitize.stop)
         self.cmb_cam_feature.currentIndexChanged.connect(self._camera_on_feature_changed)
         self.btn_cam_prev.clicked.connect(self._camera_prev_feature)
         self.btn_cam_next.clicked.connect(self._camera_next_feature)
         self.btn_cam_load.clicked.connect(self._camera_load_current_feature)
+        from .core._camera_layer_ops import _camera_open_selected
+        self.btn_cam_selected.clicked.connect(lambda: _camera_open_selected(self))
         self.btn_cam_save.clicked.connect(self._camera_save_current_feature)
         self.btn_cam_fields.clicked.connect(self._camera_ensure_fields)
         self.btn_cam_source_auto.clicked.connect(self._camera_use_auto_image_source)
@@ -1080,18 +1168,18 @@ class QCalViewDock(QDockWidget):
                   self.cb_calib_snap_dem, self.cb_calib_labels, self.cb_calib_axes]:
             self._connect_change_to_schedule(w)
         self.btn_calib_color.clicked.connect(lambda: ( (lambda c=QColorDialog.getColor(self._calib_color, self, tr('Calibration color')):
-                                                       setattr(self, "_calib_color", c) if c.isValid() else None)(), self.render_preview() ))
-        self.cb_proj_grid_enable.toggled.connect(self.render_preview)
-        self.d_proj_grid_step.valueChanged.connect(self.render_preview)
-        self.cb_az_rule_enable.toggled.connect(self.render_preview)
-        self.d_az_rule_band_pct.valueChanged.connect(self.render_preview)
-        self.d_az_rule_text_pct.valueChanged.connect(self.render_preview)
-        self.cb_use_dem_z.toggled.connect(self.render_preview)
+                                                       setattr(self, "_calib_color", c) if c.isValid() else None)(), self._request_live_preview() ))
+        self.cb_proj_grid_enable.toggled.connect(self._request_live_preview)
+        self.d_proj_grid_step.valueChanged.connect(self._request_live_preview)
+        self.cb_az_rule_enable.toggled.connect(self._request_live_preview)
+        self.d_az_rule_band_pct.valueChanged.connect(self._request_live_preview)
+        self.d_az_rule_text_pct.valueChanged.connect(self._request_live_preview)
+        self.cb_use_dem_z.toggled.connect(self._request_live_preview)
         self.cb_relief_specific_pdv.toggled.connect(self._project_relief_specific_toggled)
         self.cmb_dem.layerChanged.connect(self._on_terrain_layer_changed)
         self.cmb_dem.layerChanged.connect(self._project_relief_control_changed)
         self.cb_dem_show_all_rasters.toggled.connect(self._refresh_dem_raster_filter)
-        self.cb_dem_show_all_rasters.toggled.connect(self.render_preview)
+        self.cb_dem_show_all_rasters.toggled.connect(self._request_live_preview)
         self.cb_drape_rasters.toggled.connect(self._on_raster_drape_changed)
         self.cmb_drape_raster.layerChanged.connect(self._on_raster_drape_changed)
         self.cb_drape_show_in_qgis.toggled.connect(self._on_raster_drape_changed)
@@ -1102,7 +1190,8 @@ class QCalViewDock(QDockWidget):
         self.spin_dem_step.valueChanged.connect(self._project_relief_control_changed)
         self.spin_dem_width.valueChanged.connect(self._project_relief_control_changed)
         self.cb_wire_dashed.toggled.connect(self._project_relief_control_changed)
-        self.combo_wire_mode.currentIndexChanged.connect(self._project_relief_control_changed)
+        self.cb_occ_terrain.toggled.connect(self._sync_relief_mode_controls)
+        self.cb_occ_terrain.toggled.connect(self._project_relief_control_changed)
         self.cb_curvature.toggled.connect(self._project_relief_control_changed)
         self.d_earth_radius_km.valueChanged.connect(self._project_relief_control_changed)
         self.d_ridge_gap.valueChanged.connect(self._project_relief_control_changed)
@@ -1113,25 +1202,33 @@ class QCalViewDock(QDockWidget):
         self.d_rad_step.valueChanged.connect(self._project_relief_control_changed)
         self.cb_drape_rasters.toggled.connect(self._project_relief_control_changed)
         self.cmb_drape_raster.layerChanged.connect(self._project_relief_control_changed)
-        self.cb_curvature.toggled.connect(lambda *_: (setattr(self, '_horizon', None), setattr(self, '_horizon_params', None), getattr(self, '_overlay_cache', {}).clear(), self.render_preview()))
-        self.d_earth_radius_km.valueChanged.connect(lambda *_: (setattr(self, '_horizon', None), setattr(self, '_horizon_params', None), getattr(self, '_overlay_cache', {}).clear(), self.render_preview()))
-        self.spin_ridge_count.valueChanged.connect(self.render_preview)
-        self.d_ridge_gap.valueChanged.connect(self.render_preview)
-        self.d_ridge_prom.valueChanged.connect(self.render_preview)
-        self.spin_dem_width.valueChanged.connect(self.render_preview)
-        self.spin_dem_alpha.valueChanged.connect(self.render_preview)
-        self.cb_wire_dashed.toggled.connect(self.render_preview)
-        self.combo_wire_mode.currentIndexChanged.connect(self.render_preview)
-        self.cb_sky_dashed.toggled.connect(self.render_preview)
-        self.cb_skyline_fill.toggled.connect(self.render_preview)
-        self.spin_sky_fill_alpha.valueChanged.connect(self.render_preview)
-        self.cb_occ_objects.toggled.connect(self.render_preview)
-        self.cb_transparent_objects.toggled.connect(self.render_preview)
-        self.cb_debug_no_occ.toggled.connect(self.render_preview)
-        self.cb_show_guides.toggled.connect(self.render_preview)
-        self.d_az_step.valueChanged.connect(self.render_preview)
-        self.d_rad_step.valueChanged.connect(self.render_preview)
-        self.d_eps.valueChanged.connect(self.render_preview)
+        self.cb_occ_separate.toggled.connect(self._project_relief_control_changed)
+        self.cmb_occ_dem.layerChanged.connect(self._project_relief_control_changed)
+        self.d_occ_near_radius.valueChanged.connect(self._project_relief_control_changed)
+        self.d_occ_near_step.valueChanged.connect(self._project_relief_control_changed)
+        self.cb_curvature.toggled.connect(lambda *_: (setattr(self, '_horizon', None), setattr(self, '_horizon_params', None), getattr(self, '_overlay_cache', {}).clear(), self._request_live_preview()))
+        self.d_earth_radius_km.valueChanged.connect(lambda *_: (setattr(self, '_horizon', None), setattr(self, '_horizon_params', None), getattr(self, '_overlay_cache', {}).clear(), self._request_live_preview()))
+        self.spin_ridge_count.valueChanged.connect(self._request_live_preview)
+        self.d_ridge_gap.valueChanged.connect(self._request_live_preview)
+        self.d_ridge_prom.valueChanged.connect(self._request_live_preview)
+        self.spin_dem_width.valueChanged.connect(self._request_live_preview)
+        self.spin_dem_alpha.valueChanged.connect(self._request_live_preview)
+        self.cb_wire_dashed.toggled.connect(self._request_live_preview)
+        self.cb_occ_terrain.toggled.connect(self._request_live_preview)
+        self.cb_sky_dashed.toggled.connect(self._request_live_preview)
+        self.cb_skyline_fill.toggled.connect(self._request_live_preview)
+        self.spin_sky_fill_alpha.valueChanged.connect(self._request_live_preview)
+        self.cb_occ_objects.toggled.connect(self._request_live_preview)
+        self.cb_transparent_objects.toggled.connect(self._request_live_preview)
+        self.cb_occ_separate.toggled.connect(self._request_live_preview)
+        self.cmb_occ_dem.layerChanged.connect(self._request_live_preview)
+        self.d_occ_near_radius.valueChanged.connect(self._request_live_preview)
+        self.d_occ_near_step.valueChanged.connect(self._request_live_preview)
+        self.cb_debug_no_occ.toggled.connect(self._request_live_preview)
+        self.cb_show_guides.toggled.connect(self._request_live_preview)
+        self.d_az_step.valueChanged.connect(self._request_live_preview)
+        self.d_rad_step.valueChanged.connect(self._request_live_preview)
+        self.d_eps.valueChanged.connect(self._request_live_preview)
         for w in [self.cmb_proj, self.spin_w, self.spin_h, self.d_yaw, self.d_yaw_offset, self.d_pitch, self.d_roll,
                   self.d_hfov, self.d_vfov, self.cb_360, self.d_focal, self.d_sensorw,
                   self.d_maxdist, self.cb_auto_depth, self.cmb_perf_budget, self.cb_block_heavy_layers, self.cmb_camera, self.cmb_dem, self.combo_relief_mode, self.spin_dem_step, self.spin_dem_alpha,
@@ -1185,6 +1282,14 @@ class QCalViewDock(QDockWidget):
         def _on_projection_changed():
             txt = str(self.cmb_proj.currentText()).strip().upper()
             is_equirect = txt in ("EQUIRECT", "EQUIRECTANGULAR")
+            previous = getattr(self, '_last_projection_ui', '')
+            if previous == 'PINHOLE' and 0 < self.d_hfov.value() <= 175 and 0 < self.d_vfov.value() <= 175:
+                self._last_pinhole_fields = self.d_hfov.value(), self.d_vfov.value()
+            self._set_projection_fov_limits(txt)
+            if txt == 'PINHOLE' and previous != 'PINHOLE':
+                hfov, vfov = getattr(self, '_last_pinhole_fields', (60., 40.))
+                self.d_hfov.setValue(hfov)
+                self.d_vfov.setValue(vfov)
 
             try:
                 self.cb_360.blockSignals(True)
@@ -1342,7 +1447,8 @@ class QCalViewDock(QDockWidget):
         }
         self._connect_summary_updates()
         self._restore_main_geometry()
-        self._toggle_experimental_ui(self.cb_show_experimental.isChecked())
+        self._style_core_module_controls()
+        self._toggle_modules_ui(self.cb_show_modules.isChecked())
 
         self._ui_initializing = False
         try:
@@ -1350,9 +1456,11 @@ class QCalViewDock(QDockWidget):
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "qcalview_dock.py:1266")
         self._update_ui_summary()
-        QTimer.singleShot(0, self._project_restore_global_state)
-        QTimer.singleShot(80, self._multiview.restore_project_state)
-        QTimer.singleShot(20, lambda: self._validate_terrain_layer(notify=True, purpose="startup"))
+        self._schedule_absolute_altitude_status()
+        if not self._processing_runtime:
+            QTimer.singleShot(0, self._project_restore_global_state)
+            QTimer.singleShot(80, self._multiview.restore_project_state)
+            QTimer.singleShot(20, lambda: self._validate_terrain_layer(notify=True, purpose="startup"))
 
 
     def _load_designer_shell(self):
@@ -1362,7 +1470,7 @@ class QCalViewDock(QDockWidget):
         if not os.path.exists(ui_path):
             raise RuntimeError(f"Fichier UI introuvable : {ui_path}")
         uic.loadUi(ui_path, root)
-        translate_designer_shell(root)  # No global translator: QGIS context menus remain untouched.
+        translate_designer_shell(root)
         if not root.styleSheet().strip():
 
             root.setStyleSheet("""
@@ -1490,8 +1598,8 @@ class QCalViewDock(QDockWidget):
         self.tab_relief_layout = _placeholder_layout("placeholder_relief", self.tab_relief)
         self.tab_layers_layout = _placeholder_layout("placeholder_projected_layers", self.tab_layers)
         self.tab_export_layout = _placeholder_layout("placeholder_export", self.tab_export)
-        self.tab_gcp_layout = _placeholder_layout("placeholder_experimental", self.tab_gcp)
-        self._exp_tab_insert_pos = self.tabs.indexOf(self.tab_gcp)
+        self.tab_gcp_layout = _placeholder_layout("placeholder_modules", self.tab_gcp)
+        self._modules_tab_insert_pos = self.tabs.indexOf(self.tab_gcp)
         self._calib_tab_index = -1
         self.tab_calib3d = QWidget()
         self.tab_calib3d_layout = QVBoxLayout(self.tab_calib3d)
@@ -1687,7 +1795,9 @@ class QCalViewDock(QDockWidget):
             try:
                 self._restore_qgis_theme_settings()
                 if bool(getattr(self, 'cb_theme_auto_sync', None) and self.cb_theme_auto_sync.isChecked()):
-                    self._on_qgis_theme_auto_sync_toggled(True)
+
+
+                    self._on_qgis_theme_auto_sync_toggled(True, persist=False)
             finally:
                 self._suspend_theme_auto_apply = False
         except Exception as _qcv_exc:
@@ -1733,20 +1843,20 @@ class QCalViewDock(QDockWidget):
 
     def _update_ui_summary(self, *_args):
         try:
-            photo = os.path.basename(self.photo_path) if getattr(self, "photo_path", None) else 'No photo'
+            photo = os.path.basename(self.photo_path) if getattr(self, "photo_path", None) else tr('No photo')
             pdv = ""
             try:
                 pdv = self.cmb_cam_feature.currentText().strip()
             except Exception:
                 pdv = ""
-            self.lbl_info.setText(tr(photo))
-            self.lbl_current_pdv.setText(tr(pdv if pdv else 'No active viewpoint'))
+            self.lbl_info.setText(photo)
+            self.lbl_current_pdv.setText(pdv or tr('No active viewpoint'))
 
             proj = str(self.cmb_proj.currentText()) if hasattr(self, "cmb_proj") else "—"
             hfov = float(self.d_hfov.value()) if hasattr(self, "d_hfov") else 0.0
             vfov = float(self.d_vfov.value()) if hasattr(self, "d_vfov") else 0.0
             if getattr(self, "lbl_cockpit_projection", None) is not None:
-                self.lbl_cockpit_projection.setText(tr(f"{proj}\nHFOV : {hfov:.1f}° · VFOV : {vfov:.1f}°"))
+                self.lbl_cockpit_projection.setText(f"{proj}\nHFOV : {hfov:.1f}° · VFOV : {vfov:.1f}°")
 
             x = y = None
             crs_authid = ""
@@ -1755,32 +1865,33 @@ class QCalViewDock(QDockWidget):
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "qcalview_dock.py:1668")
             cam_h = float(self.d_camheight.value()) if hasattr(self, "d_camheight") else 0.0
+            cam_height_label = tr("Absolute Z" if getattr(self, "cb_alt_absolute", None) is not None and self.cb_alt_absolute.isChecked() else "Height")
             crs_html = f" · <b>{html.escape(str(crs_authid))}</b>" if crs_authid else ""
             if x is None or y is None:
-                self.lbl_cockpit_camera.setText(tr(f"<b>X : —</b>    <b>Y : —</b>{crs_html}<br>Ground Z: —    Height: {cam_h:.2f} m"))
+                self.lbl_cockpit_camera.setText(f"<b>X : —</b>    <b>Y : —</b>{crs_html}<br>{tr('Ground Z')} : —    {cam_height_label} : {cam_h:.2f} m")
             else:
                 x_txt = f"{x:,.2f}".replace(",", " ")
                 y_txt = f"{y:,.2f}".replace(",", " ")
-                self.lbl_cockpit_camera.setText(tr(f"<b>X : {x_txt}</b>    <b>Y : {y_txt}</b>{crs_html}<br>Ground Z: —    Height: {cam_h:.2f} m"))
+                self.lbl_cockpit_camera.setText(f"<b>X : {x_txt}</b>    <b>Y : {y_txt}</b>{crs_html}<br>{tr('Ground Z')} : —    {cam_height_label} : {cam_h:.2f} m")
 
             yaw = float(self.d_yaw.value()) if hasattr(self, "d_yaw") else 0.0
             pitch = float(self.d_pitch.value()) if hasattr(self, "d_pitch") else 0.0
             roll = float(self.d_roll.value()) if hasattr(self, "d_roll") else 0.0
             md = float(self.d_maxdist.value()) if hasattr(self, "d_maxdist") else 0.0
             info = (
-                f"Viewpoint: {pdv or '—'}<br>"
-                f"Projection: {proj}<br>"
-                f"Azimuth: {yaw:.1f}° · Pitch: {pitch:.1f}° · Roll: {roll:.1f}°<br>"
-                f"HFOV : {hfov:.1f}° · VFOV : {vfov:.1f}° · Distance max : {md:.0f} m"
+                f"{tr('Viewpoint')} : {html.escape(pdv) or '—'}<br>"
+                f"{tr('Projection')} : {html.escape(proj)}<br>"
+                f"{tr('Azimuth')} : {yaw:.1f}° · {tr('Pitch')} : {pitch:.1f}° · {tr('Roll')} : {roll:.1f}°<br>"
+                f"HFOV : {hfov:.1f}° · VFOV : {vfov:.1f}° · {tr('Max distance')} : {md:.0f} m"
             )
             if hasattr(self, "lbl_theme_in_layers") and hasattr(self, "cmb_qgis_theme"):
                 try:
                     th = str(self.cmb_qgis_theme.currentText() or "—")
-                    self.lbl_theme_in_layers.setText(tr(f"Active theme: {th}"))
+                    self.lbl_theme_in_layers.setText(tr("Active theme: %1").replace("%1", th))
                 except Exception as _qcv_exc:
                     _qcv_suppress(_qcv_exc, "qcalview_dock.py:1693")
             if hasattr(self, "lbl_preview_info"):
-                self.lbl_preview_info.setText(tr(info))
+                self.lbl_preview_info.setText(info)
             if getattr(self, "viewer", None) is not None and hasattr(self.viewer, "update_info"):
                 self.viewer.update_info()
         except Exception as _qcv_exc:
@@ -1888,6 +1999,13 @@ class QCalViewDock(QDockWidget):
 
         try:
             if not self.isFloating():
+                if self._qcv_qt6111_dock_guard:
+                    qcv_log(
+                        'Fit floating window ignored while QCALVIEW is docked '
+                        '(Qt 6.11.1 / Windows group tear-down safeguard).',
+                        'PLUGIN', 'WARNING'
+                    )
+                    return
                 self.setFloating(True)
             screen = None
             try:
@@ -1932,10 +2050,8 @@ class QCalViewDock(QDockWidget):
             if (not getattr(self, '_ui_initializing', False)
                     and not getattr(self, '_suspend_theme_auto_apply', False)
                     and not getattr(self, '_restoring_project_state', False)):
-                # The cockpit theme is the project/base theme.
-                # Selecting it immediately affects every PDV through inheritance,
-                # while the native QGIS canvas stays unchanged unless the explicit
-                # "Apply to QGIS too" option is enabled.
+
+
                 QTimer.singleShot(0, lambda: self.apply_qgis_theme_to_overlays(scope='base'))
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "qcalview_dock.py:1849")
@@ -2051,30 +2167,31 @@ class QCalViewDock(QDockWidget):
             _qcv_suppress(_qcv_exc, "qcalview_dock.py:1959")
 
     def _schedule_absolute_altitude_status(self, *_args):
-        if hasattr(self, '_alt_diag_timer') and not getattr(self, '_ui_initializing', False):
+        if not getattr(self, '_ui_initializing', True) and hasattr(self, '_alt_diag_timer'):
             self._alt_diag_timer.start()
 
     def _on_absolute_altitude_toggled(self, checked):
-        # Loading an existing viewpoint should never trigger a modal dialog.
+
         if not checked or getattr(self, '_camera_loading_feature', False) or getattr(self, '_ui_initializing', False):
             return
-        vcrs, _ = configured_vertical_crs(QgsProject.instance())
-        if vcrs is not None:
-            return
-        self.cb_alt_absolute.blockSignals(True)
-        self.cb_alt_absolute.setChecked(False)
-        self.cb_alt_absolute.blockSignals(False)
-        answer = QMessageBox.question(
-            self, tr('Missing vertical reference'),
-            tr('A valid vertical CRS must be set before enabling absolute altitude. Open QCALVIEW settings?'),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if answer == QMessageBox.StandardButton.Yes:
-            self.open_settings_dialog()
-            vcrs, _ = configured_vertical_crs(QgsProject.instance())
-            if vcrs is not None:
-                self.cb_alt_absolute.setChecked(True)
+        crs, source = configured_vertical_crs(QgsProject.instance())
+        if crs is None:
+            self.cb_alt_absolute.blockSignals(True)
+            self.cb_alt_absolute.setChecked(False)
+            self.cb_alt_absolute.blockSignals(False)
+            action = QMessageBox.question(
+                self, tr('Référence altimétrique manquante'),
+                tr('Aucun SCR vertical valide n’est configuré pour QCALVIEW.\n'
+                   'Souhaites-tu ouvrir les options pour choisir le SCR vertical du projet '
+                   'ou une référence spécifique ?'),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if action == QMessageBox.StandardButton.Yes:
+                self.open_settings_dialog()
+                crs, source = configured_vertical_crs(QgsProject.instance())
+                if crs is not None:
+                    self.cb_alt_absolute.setChecked(True)
         self._schedule_absolute_altitude_status()
 
     def _update_absolute_altitude_status(self):
@@ -2087,42 +2204,41 @@ class QCalViewDock(QDockWidget):
         label.show()
         vcrs, source = configured_vertical_crs(QgsProject.instance())
         if vcrs is None:
-            label.setText(tr('Missing vertical CRS: define it in the QGIS project or QCALVIEW settings.'))
+            label.setText(tr('⚠ Référence verticale absente : régler le SCR vertical dans les options QCALVIEW / projet QGIS.'))
             label.setStyleSheet('color:#ba2929; font-size:10px;')
             return
-        name = str(vcrs.authid() or vcrs.description() or '?')
-        base = tr('Camera vertical CRS: %1 (%2).').replace('%1', name).replace('%2',
-            tr('QGIS project') if source == 'project' else tr('specific selection'))
+        display = str(vcrs.authid() or vcrs.description() or '?')
+        base_text = tr(f'Référence caméra : {display} ({"projet QGIS" if source == "project" else "choix spécifique"}).')
         dem = self.cmb_dem.currentLayer() if hasattr(self, 'cmb_dem') else None
         if not isinstance(dem, QgsRasterLayer) or not dem.isValid():
-            label.setText(base + ' ' + tr('No DEM selected: ΔZ unavailable.'))
-            label.setStyleSheet('color:#a35a00; font-size:10px;')
+            label.setText(base_text + ' ' + tr('MNT absent : ΔZ indisponible.'))
             return
-        compatibility = vertical_comparison(vcrs, raster_vertical_crs(dem))
+        dem_crs = raster_vertical_crs(dem)
+        compatibility = vertical_comparison(vcrs, dem_crs)
         if compatibility == 'mismatch':
-            label.setText(base + ' ' + tr('Vertical CRS mismatch: ΔZ unavailable; no automatic conversion.'))
+            label.setText(base_text + ' ' + tr('⚠ Référence du MNT différente : aucune comparaison ΔZ ni conversion automatique.'))
             label.setStyleSheet('color:#ba2929; font-size:10px;')
             return
-        warning = (tr('DEM vertical CRS unknown: ΔZ is indicative only (not certified).')
-                   if compatibility == 'unknown' else tr('Compatible vertical CRSs.'))
+        if compatibility == 'unknown':
+            warning = tr('Référence verticale du MNT inconnue : ΔZ uniquement indicatif (non certifié).')
+        else:
+            warning = tr('SCR verticaux compatibles.')
         dz_text = ''
         try:
             feat = self._camera_current_feature()
             if feat is not None and feat.isValid():
                 cam_pt, cam_crs = self._camera_point_in_work_crs(feat)
-                dem_pt = cam_pt
-                if cam_crs != dem.crs():
-                    dem_pt = QgsCoordinateTransform(cam_crs, dem.crs(), QgsProject.instance()).transform(cam_pt)
-                ground_z, ok = dem.dataProvider().sample(dem_pt, 1)
-                if bool(ok) and math.isfinite(float(ground_z)):
-                    dz = float(self.d_camheight.value()) - float(ground_z)
-                    dz_text = ' · ΔZ = {:+.2f} m'.format(dz)
+                sampler, _ = self._make_z_sampler(dem, cam_crs)
+                ground_z, valid_z = sampler.sample_checked(cam_pt)
+                if bool(valid_z) and math.isfinite(float(ground_z)):
+                    dz = float(self.d_camheight.value()) - ground_z
+                    dz_text = f' · ΔZ = {dz:+.2f} m'
                     if compatibility == 'compatible' and dz < -0.1:
-                        warning += ' ' + tr('Camera below the terrain.')
-        except Exception as exc:
-            qcv_log(f'Altitude diagnostic unavailable: {exc}', 'ALTITUDE', 'WARNING')
-        label.setText(base + ' ' + warning + dz_text)
-        label.setStyleSheet('color:#a35a00; font-size:10px;' if compatibility == 'unknown' else 'color:#247043; font-size:10px;')
+                        warning += ' ' + tr('⚠ Caméra sous le terrain.')
+        except Exception:
+            dz_text = ''
+        label.setText(base_text + ' ' + warning + dz_text)
+        label.setStyleSheet('color:#a35a00; font-size:10px;' if compatibility == 'unknown' or '⚠' in warning else 'color:#247043; font-size:10px;')
 
     def open_settings_dialog(self):
         dlg = QDialog(self)
@@ -2145,8 +2261,8 @@ class QCalViewDock(QDockWidget):
 
         grp = QGroupBox(tr("Interface"))
         grid = QGridLayout(grp)
-        chk_exp = QCheckBox(tr('Show Experimental Tools tab'))
-        chk_exp.setChecked(bool(self.cb_show_experimental.isChecked()))
+        chk_exp = QCheckBox(tr('Afficher l’onglet Modules'))
+        chk_exp.setChecked(bool(self.cb_show_modules.isChecked()))
         chk_lowlat = QCheckBox(tr('Enable low-latency preview'))
         chk_lowlat.setChecked(bool(self.cb_lowlat.isChecked()))
         chk_labels = QCheckBox(tr('Show labels in preview'))
@@ -2181,34 +2297,34 @@ class QCalViewDock(QDockWidget):
         row_out = QWidget(); row_lay = QHBoxLayout(row_out); row_lay.setContentsMargins(0,0,0,0); row_lay.setSpacing(6)
         row_lay.addWidget(txt_default_out, 1); row_lay.addWidget(btn_default_out)
         btn_default_out.clicked.connect(lambda: (lambda d=QFileDialog.getExistingDirectory(dlg, tr('Default output folder'), txt_default_out.text()): txt_default_out.setText(tr(d)) if d else None)())
-        # Project-local vertical datum preference. Does not change QGIS project CRS.
+
         from qgis.gui import QgsProjectionSelectionWidget, QgsCoordinateReferenceSystemProxyModel
-        from .core._vertical_reference import _vertical_component
         project = QgsProject.instance()
-        _, vertical_mode = configured_vertical_crs(project)
+        crs_current, crs_mode = configured_vertical_crs(project)
         cmb_vertical_mode = QComboBox()
-        cmb_vertical_mode.addItem(tr('Use QGIS project vertical CRS'), 'project')
-        cmb_vertical_mode.addItem(tr('Use specific QCALVIEW vertical CRS'), 'custom')
-        cmb_vertical_mode.setCurrentIndex(1 if vertical_mode == 'custom' else 0)
-        vertical_selector = QgsProjectionSelectionWidget(dlg)
+        cmb_vertical_mode.addItem(tr('Utiliser le SCR vertical du projet QGIS'), 'project')
+        cmb_vertical_mode.addItem(tr('Utiliser un SCR vertical spécifique à QCALVIEW'), 'custom')
+        cmb_vertical_mode.setCurrentIndex(1 if crs_mode == 'custom' else 0)
+        vertical_selector = QgsProjectionSelectionWidget()
         vertical_selector.setFilters(QgsCoordinateReferenceSystemProxyModel.Filter.FilterVertical)
-        custom_authid = str(project.readEntry('QCALVIEW', VERTICAL_CRS_KEY, '')[0] or '').strip()
-        if custom_authid:
-            selected = QgsCoordinateReferenceSystem(custom_authid)
-            if _vertical_component(selected) is not None:
-                vertical_selector.setCrs(selected)
+        custom_auth = str(project.readEntry('QCALVIEW', VERTICAL_CRS_KEY, '')[0] or '')
+        if custom_auth:
+            custom_crs = QgsCoordinateReferenceSystem(custom_auth)
+            if custom_crs.isValid():
+                vertical_selector.setCrs(custom_crs)
         vertical_selector.setEnabled(cmb_vertical_mode.currentData() == 'custom')
         cmb_vertical_mode.currentIndexChanged.connect(
             lambda *_: vertical_selector.setEnabled(cmb_vertical_mode.currentData() == 'custom'))
-        project_vertical = project.verticalCrs()
-        project_vertical_name = str(project_vertical.authid() or project_vertical.description()) if project_vertical.isValid() else tr('Not defined')
-        label_project_vertical = QLabel(tr('QGIS project vertical CRS: %1').replace('%1', project_vertical_name))
-        label_project_vertical.setWordWrap(True)
-        note_vertical = QLabel(tr('The camera and DEM vertical references must be compatible. No automatic height conversion.'))
+        vertical_selector.setToolTip(tr('SCR vertical uniquement ; aucune transformation d’altitude n’est appliquée.'))
+        vcrs_project = project.verticalCrs()
+        label_proj_vertical = QLabel(tr('SCR du projet : ') + (str(vcrs_project.authid() or vcrs_project.description()) if vcrs_project.isValid() else tr('NON DÉFINI')))
+        label_proj_vertical.setWordWrap(True)
+        label_proj_vertical.setStyleSheet('color:#a35a00;' if not vcrs_project.isValid() else 'color:#247043;')
+        note_vertical = QLabel(tr('La référence de l’altitude source et celle du MNT doivent être compatibles. Pas de conversion géodésique implicite.'))
         note_vertical.setWordWrap(True)
-        form_vars.addRow(tr('Vertical reference'), cmb_vertical_mode)
-        form_vars.addRow('', label_project_vertical)
-        form_vars.addRow(tr('Specific vertical CRS'), vertical_selector)
+        form_vars.addRow(tr('Référence altimétrique'), cmb_vertical_mode)
+        form_vars.addRow('', label_proj_vertical)
+        form_vars.addRow(tr('SCR vertical spécifique'), vertical_selector)
         form_vars.addRow('', note_vertical)
         form_vars.addRow(tr('Body radius'), spin_earth_radius)
         form_vars.addRow(tr('Maximum projected layers'), spin_max_layers)
@@ -2216,12 +2332,23 @@ class QCalViewDock(QDockWidget):
         form_vars.addRow(tr('Default output folder'), row_out)
         lay.addWidget(grp_vars)
 
+        addon_group = QGroupBox(tr('Modules complémentaires'))
+        addon_lay = QVBoxLayout(addon_group)
+        addon_text = QLabel(tr('Installer, activer ou retirer des modules sans redémarrer QGIS. '
+                                   'Les outils Processing sont chargés à la demande.'))
+        addon_text.setWordWrap(True)
+        addon_lay.addWidget(addon_text)
+        btn_manage_addons = QPushButton(tr('Gérer les modules…'), addon_group)
+        btn_manage_addons.clicked.connect(self.open_module_manager_dialog)
+        addon_lay.addWidget(btn_manage_addons)
+        lay.addWidget(addon_group)
+
         version = QLabel(
             tr("<b>QCALVIEW</b><br>"
-            "Version 40.22<br>"
+            f"Version {PLUGIN_VERSION}<br>"
             "Visual simulation &amp; geomatics for QGIS<br>"
-            "Developed by Fabrice Kerzerho — ArcTan°<br>"
-            "© 2026 Fabrice Kerzerho — ArcTan°<br>"
+            "Développé par ArcTan°<br>"
+            "© 2026 ArcTan°<br>"
             "GNU GPL v3 or later<br><br>"
             "<a href='https://www.qcalview.com'>qcalview.com</a>")
         )
@@ -2256,25 +2383,24 @@ class QCalViewDock(QDockWidget):
 
         buttons = QDialogButtonBox(QC.QDialogButtonBox_StandardButton_Ok | QC.QDialogButtonBox_StandardButton_Cancel)
         lay.addWidget(buttons)
-        def _accept_settings():
+        def _accept_if_vertical_valid():
             if cmb_vertical_mode.currentData() == 'custom':
                 candidate = vertical_selector.crs()
-                if (candidate is None or not candidate.isValid()
-                        or not candidate.authid() or _vertical_component(candidate) is None):
-                    QMessageBox.warning(dlg, tr('Vertical reference'),
-                        tr('Please select a valid vertical CRS (not a horizontal CRS).'))
+                from .core._vertical_reference import _vertical_component
+                if candidate is None or not candidate.isValid() or not candidate.authid() or _vertical_component(candidate) is None:
+                    QMessageBox.warning(dlg, tr('SCR vertical'), tr('Sélectionner un SCR vertical EPSG valide (et non un SCR horizontal).'))
                     return
             dlg.accept()
-        buttons.accepted.connect(_accept_settings)
+        buttons.accepted.connect(_accept_if_vertical_valid)
         buttons.rejected.connect(dlg.reject)
 
         if dialog_exec(dlg) == QC.QDialog_DialogCode_Accepted:
-            self.cb_show_experimental.setChecked(chk_exp.isChecked())
+            self.cb_show_modules.setChecked(chk_exp.isChecked())
             self.cb_lowlat.setChecked(chk_lowlat.isChecked())
             self.cb_show_labels.setChecked(chk_labels.isChecked())
             self.cb_export_metadata.setChecked(chk_meta.isChecked())
             try:
-                self._settings.setValue(_SHOW_EXPERIMENTAL_SETTING, bool(chk_exp.isChecked()))
+                self._settings.setValue(_SHOW_MODULES_SETTING, bool(chk_exp.isChecked()))
                 self._settings.setValue("QCALVIEW/ui/low_latency_preview", bool(chk_lowlat.isChecked()))
                 self._settings.setValue("QCALVIEW/ui/show_preview_labels", bool(chk_labels.isChecked()))
                 self._settings.setValue("QCALVIEW/export_write_metadata", bool(chk_meta.isChecked()))
@@ -2299,18 +2425,50 @@ class QCalViewDock(QDockWidget):
             self._update_ui_summary()
             self._schedule_absolute_altitude_status()
 
-    def _toggle_experimental_ui(self, checked):
+    def _refresh_addon_launchers(self):
+        layout = getattr(self, '_addon_launch_layout', None)
+        if layout is None:
+            return
+        for widget in getattr(self, '_addon_launchers', []):
+            layout.removeWidget(widget)
+            widget.hide()
+            widget.deleteLater()
+        self._addon_launchers = self._addon_manager.populate_buttons(layout, self)
+
+    def open_module_manager_dialog(self):
+        from .modules.module_manager_dialog import ModuleManagerDialog
+        dlg = ModuleManagerDialog(self._addon_manager, self)
+        dialog_exec(dlg)
+
+    def open_collections_dialog(self):
+        from .modules.collections import CollectionManager
+        from .modules.collections_dialog import CollectionDialog
+        from .core._schematic_symbols import get_symbol_library
+        manager = CollectionManager(on_change=lambda: get_symbol_library(self._plugin_dir).reload())
+        dialog_exec(CollectionDialog(self, manager))
+
+    def _style_core_module_controls(self):
+
+        for item in ('grp_calib', 'grp_monoplot', 'grp_photo_digitize', 'grp_gcp'):
+            group = getattr(self, item, None)
+            if group is not None:
+                group.toggle_button.setStyleSheet(
+                    'QToolButton { border: 1px solid palette(mid); border-radius: 5px; '
+                    'padding: 7px 9px; background: palette(button); text-align: left; }'
+                    'QToolButton:checked { font-weight: 600; }')
+
+    def _toggle_modules_ui(self, checked):
         try:
             want = bool(checked)
             try:
-                self._settings.setValue(_SHOW_EXPERIMENTAL_SETTING, want)
+                self._settings.setValue(_SHOW_MODULES_SETTING, want)
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "qcalview_dock.py:2103")
             idx = self.tabs.indexOf(self.tab_gcp)
             if want:
                 if idx < 0:
                     insert_at = min(getattr(self, '_exp_tab_insert_pos', 4), self.tabs.count())
-                    self.tabs.insertTab(insert_at, self.tab_gcp, self._icon("tools.svg"), tr('Experimental Tools'))
+                    self.tabs.insertTab(insert_at, self.tab_gcp, self._icon("tools.svg"), tr('Modules'))
                 if hasattr(self, 'grp_calib'):
                     self.grp_calib.setVisible(True)
                 if hasattr(self, 'grp_calib_world'):
@@ -2351,6 +2509,17 @@ class QCalViewDock(QDockWidget):
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "qcalview_dock.py:2147")
         return self.force_refresh_now()
+
+    def _set_projection_fov_limits(self, projection):
+        projection = str(projection).upper()
+        limits = (175., 175.) if projection == 'PINHOLE' else (
+            (360., 175.) if projection == 'CYLINDRICAL' else (360., 180.))
+        for widget, value in zip((self.d_hfov, self.d_vfov), limits):
+            previous = widget.blockSignals(True)
+            try:
+                widget.setMaximum(value)
+            finally:
+                widget.blockSignals(previous)
 
     def _is360_mode(self) -> bool:
 
@@ -2675,7 +2844,7 @@ class QCalViewDock(QDockWidget):
                         viewer.hide()
                     except Exception as _qcv_exc:
                         _qcv_suppress(_qcv_exc, "qcalview_dock.py:2471")
-            # Closing the dock must never lose project or viewpoint visual state.
+
             try:
                 self._project_save_global_relief()
             except Exception as _qcv_exc:
@@ -2690,6 +2859,11 @@ class QCalViewDock(QDockWidget):
                 self._restore_drape_qgis_visibility()
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "qcalview_dock.py:restore_drape_visibility_close")
+            try:
+                if getattr(self, '_photo_digitize', None) is not None:
+                    self._photo_digitize.stop()
+            except Exception as exc:
+                _qcv_suppress(exc, 'qcalview_dock.py:close-photo-digitize')
             self._teardown_overlays()
         finally:
             super().closeEvent(ev)
@@ -2713,9 +2887,7 @@ def _do_render_with_quality(self, quality: str):
 
 def force_refresh_now(self):
 
-    # A manual full refresh must take ownership of the single renderer.  Cancel
-    # pending Multi-View background passes first; they will be re-scheduled after
-    # the active refresh by the normal scene-change path if required.
+
     try:
         _mv = getattr(self, '_multiview', None)
         if _mv is not None and hasattr(_mv, 'cancel_secondary_work'):
@@ -2774,49 +2946,36 @@ def _show_profiler_report(self):
     QMessageBox.information(self, tr('Performance report'), tr(text))
 
 def _relief_mode_id(self):
-    try:
-        idx = int(self.combo_relief_mode.currentIndex())
-    except Exception:
-        idx = 0
-    mapping = {
-        0: 'none',
-        1: 'transparent',
-        2: 'opaque',
-        3: 'wireframe',
-        4: 'ridgelines',
-        5: 'skyline',
-    }
-    return mapping.get(idx, 'none')
+    return str(self.combo_relief_mode.currentData() or 'none')
 
-def _set_relief_mode_id(self, mode):
 
-    key=str(mode or 'none').strip().lower()
-    mapping={
-        'none':0, 'transparent':1, 'opaque':2, 'wireframe':3,
-        'ridgelines':4, 'skyline':5,
-    }
-    idx=int(mapping.get(key,0))
+def _set_relief_mode_id(self, mode, occlusion=None, wire_mode=None):
+    from .core._relief_modes import restore_relief
+    mode, occlusion = restore_relief(mode, occlusion, wire_mode)
+    combo = self.combo_relief_mode
+    old = combo.blockSignals(True)
     try:
-        combo=getattr(self,'combo_relief_mode',None)
-        if combo is None:
-            return False
-        old=combo.blockSignals(True)
-        combo.setCurrentIndex(idx)
+        combo.setCurrentIndex(combo.findData(mode))
+    finally:
         combo.blockSignals(old)
-        self._sync_relief_mode_controls()
-        return True
-    except Exception:
-        return False
+    mask = self.cb_occ_terrain
+    old = mask.blockSignals(True)
+    try:
+        mask.setChecked(occlusion)
+    finally:
+        mask.blockSignals(old)
+    self._sync_relief_mode_controls()
+    return True
+
 
 def _sync_relief_mode_controls(self):
     mode = _relief_mode_id(self)
     mapping = {
         'cb_show_dem': (mode == 'wireframe'),
         'cb_draw_skyline': (mode == 'skyline'),
-        'cb_draw_ridgelines': (mode == 'ridgelines'),
-        'cb_occ_terrain': (mode != 'none'),
-        'cb_occ_layers': (mode != 'none'),
-        'cb_transparent_topo': (mode == 'transparent'),
+        'cb_draw_ridgelines': (mode == 'edges'),
+        'cb_occ_layers': self.cb_occ_terrain.isChecked(),
+        'cb_transparent_topo': (mode == 'none' and self.cb_occ_terrain.isChecked()),
         'cb_skyline_fill': (mode == 'opaque'),
     }
     for attr, checked in mapping.items():
@@ -2836,21 +2995,12 @@ def _sync_relief_mode_controls(self):
             self.cb_wire_dashed.setVisible(wire_visible)
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "qcalview_dock.py:2617")
-    try:
-        if getattr(self, 'combo_wire_mode', None) is not None:
-            self.combo_wire_mode.setVisible(wire_visible)
-    except Exception as _qcv_exc:
-        _qcv_suppress(_qcv_exc, "qcalview_dock.py:2622")
-    try:
-        if getattr(self, 'lbl_wire_mode', None) is not None:
-            self.lbl_wire_mode.setVisible(wire_visible)
-    except Exception as _qcv_exc:
-        _qcv_suppress(_qcv_exc, "qcalview_dock.py:2627")
-
-    skyline_visible = (mode == 'skyline')
+    skyline_visible = (mode in ('skyline', 'edges'))
     try:
         if getattr(self, 'grp_skyline', None) is not None:
             self.grp_skyline.setVisible(skyline_visible)
+            self.d_ridge_prom.setVisible(mode == 'edges')
+            self.lbl_ridge_sensitivity.setVisible(mode == 'edges')
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "qcalview_dock.py:2634")
 
@@ -2860,7 +3010,7 @@ def _on_relief_mode_changed(self, *_args):
         self._sync_relief_mode_controls()
     finally:
         try:
-            self.render_preview()
+            self._request_live_preview()
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "qcalview_dock.py:2644")
 
@@ -2879,8 +3029,9 @@ setattr(QCalViewDock, '_make_schematic_base', _make_schematic_base)
 setattr(QCalViewDock, '_activate_schematic_view', _activate_schematic_view)
 setattr(QCalViewDock, '_is_schematic_view', _is_schematic_view)
 
-from .core._utils_ops import _deg, _connect_change_to_schedule, _begin_render_field_edit, _end_render_field_edit, _on_camera_layer_changed, load_photo, open_viewer, add_layer, add_layer_object, _on_layer_table_double_clicked, remove_layer, current_style, move_up, move_down, _finite_uv, _safe_line, _azimuth_deg, _elev_deg, _make_z_sampler, edit_style, _get_base_scaled, _refresh_preview_and_viewer, _on_toggle_center_axis, _on_toggle_pdv_axis, install_global_shortcuts, _mb, _cancel_maptool, _refresh_layer_list_labels, _on_layer_table_item_changed, sync_all_layer_styles_from_qgis, _prune_missing_overlay_layers, _on_project_layers_removed, refresh_qgis_themes, apply_qgis_theme_to_overlays, _on_qgis_theme_auto_sync_toggled, _restore_qgis_theme_settings
+from .core._utils_ops import _deg, _request_live_preview, _connect_change_to_schedule, _begin_render_field_edit, _end_render_field_edit, _on_camera_layer_changed, load_photo, open_viewer, add_layer, add_layer_object, _on_layer_table_double_clicked, remove_layer, current_style, move_up, move_down, _finite_uv, _safe_line, _azimuth_deg, _elev_deg, _make_z_sampler, edit_style, _get_base_scaled, _refresh_preview_and_viewer, _on_toggle_center_axis, _on_toggle_pdv_axis, install_global_shortcuts, _mb, _cancel_maptool, _refresh_layer_list_labels, _on_layer_table_item_changed, sync_all_layer_styles_from_qgis, _prune_missing_overlay_layers, _on_project_layers_removed, refresh_qgis_themes, apply_qgis_theme_to_overlays, _on_qgis_theme_auto_sync_toggled, _on_qgis_theme_apply_to_qgis_toggled, _restore_qgis_theme_settings, _update_height_field_warning
 setattr(QCalViewDock, '_deg', _deg)
+setattr(QCalViewDock, '_request_live_preview', _request_live_preview)
 setattr(QCalViewDock, '_connect_change_to_schedule', _connect_change_to_schedule)
 setattr(QCalViewDock, '_begin_render_field_edit', _begin_render_field_edit)
 setattr(QCalViewDock, '_end_render_field_edit', _end_render_field_edit)
@@ -2900,7 +3051,11 @@ setattr(QCalViewDock, '_azimuth_deg', _azimuth_deg)
 setattr(QCalViewDock, '_elev_deg', _elev_deg)
 setattr(QCalViewDock, '_make_z_sampler', _make_z_sampler)
 setattr(QCalViewDock, 'edit_style', edit_style)
+from .core._scene3d import begin_scene3d_capture, end_scene3d_capture
+setattr(QCalViewDock, 'begin_scene3d_capture', begin_scene3d_capture)
+setattr(QCalViewDock, 'end_scene3d_capture', end_scene3d_capture)
 setattr(QCalViewDock, '_refresh_layer_list_labels', _refresh_layer_list_labels)
+setattr(QCalViewDock, '_update_height_field_warning', _update_height_field_warning)
 setattr(QCalViewDock, '_on_layer_table_item_changed', _on_layer_table_item_changed)
 setattr(QCalViewDock, 'sync_all_layer_styles_from_qgis', sync_all_layer_styles_from_qgis)
 setattr(QCalViewDock, '_prune_missing_overlay_layers', _prune_missing_overlay_layers)
@@ -2908,6 +3063,7 @@ setattr(QCalViewDock, '_on_project_layers_removed', _on_project_layers_removed)
 setattr(QCalViewDock, 'refresh_qgis_themes', refresh_qgis_themes)
 setattr(QCalViewDock, 'apply_qgis_theme_to_overlays', apply_qgis_theme_to_overlays)
 setattr(QCalViewDock, '_on_qgis_theme_auto_sync_toggled', _on_qgis_theme_auto_sync_toggled)
+setattr(QCalViewDock, '_on_qgis_theme_apply_to_qgis_toggled', _on_qgis_theme_apply_to_qgis_toggled)
 setattr(QCalViewDock, '_restore_qgis_theme_settings', _restore_qgis_theme_settings)
 setattr(QCalViewDock, '_get_base_scaled', _get_base_scaled)
 setattr(QCalViewDock, '_refresh_preview_and_viewer', _refresh_preview_and_viewer)
@@ -2957,7 +3113,7 @@ setattr(QCalViewDock, '_monoplot_current_pdv_info', _monoplot_current_pdv_info)
 setattr(QCalViewDock, '_monoplot_current_camera_context', _monoplot_current_camera_context)
 setattr(QCalViewDock, '_monoplot_image_probe_info', _monoplot_image_probe_info)
 from .core._render_ops import _pick_dem_color, _build_horizon_cache, _is_visible_by_horizon, _update_horizon_by_segment, _draw_dem_wireframe, _draw_skyline, _draw_dem_opaque, _draw_azimuth_rule, _make_pov_curved_sampler, _apply_pov_curvature_to_z, _curvature_drop_from_cam_xy, _effective_curvature_radius
-from .core._render_ops import _draw_dem_ridgelines   
+from .core._render_ops import _draw_dem_ridgelines
 setattr(QCalViewDock, '_draw_dem_ridgelines', _draw_dem_ridgelines)
 setattr(QCalViewDock, '_pick_dem_color', _pick_dem_color)
 setattr(QCalViewDock, '_build_horizon_cache', _build_horizon_cache)
@@ -3041,7 +3197,7 @@ setattr(QCalViewDock, '_draw_label', _draw_label)
 setattr(QCalViewDock, 'render_preview', render_preview)
 setattr(QCalViewDock, '_render_debounce_timeout', _render_debounce_timeout)
 setattr(QCalViewDock, '_render_debounce_delay_ms', _render_debounce_delay_ms)
-setattr(QCalViewDock, 'update_preview', render_preview)  
+setattr(QCalViewDock, 'update_preview', render_preview)
 
 setattr(QCalViewDock, '_clear_base_cache_and_render', _clear_base_cache_and_render)
 setattr(QCalViewDock, '_draw_fov_frame', _draw_fov_frame)

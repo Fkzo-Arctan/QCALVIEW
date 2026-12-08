@@ -112,11 +112,11 @@ def project_capture_global_relief(self):
     out = {
         'dem_layer_id': '',
         'relief_mode': 'none',
-        'use_dem_z': _widget_bool(self, 'cb_use_dem_z', False),
+        'use_dem_z': _widget_bool(self, 'cb_use_dem_z', True),
         'dem_step': _widget_float(self, 'spin_dem_step', 25.0),
         'dem_width': _widget_int(self, 'spin_dem_width', 1),
         'wire_dashed': _widget_bool(self, 'cb_wire_dashed', False),
-        'wire_mode': 0,
+        'terrain_occlusion': _widget_bool(self, 'cb_occ_terrain', False),
         'curvature': _widget_bool(self, 'cb_curvature', True),
         'earth_radius_km': _widget_float(self, 'd_earth_radius_km', 6370.0),
         'ridge_gap': _widget_float(self, 'd_ridge_gap', 250.0),
@@ -127,6 +127,10 @@ def project_capture_global_relief(self):
         'sky_dashed': _widget_bool(self, 'cb_sky_dashed', False),
         'drape_enabled': _widget_bool(self, 'cb_drape_rasters', False),
         'drape_layer_id': '',
+        'occ_separate': _widget_bool(self, 'cb_occ_separate', False),
+        'occ_dem_layer_id': '',
+        'occ_near_radius': _widget_float(self, 'd_occ_near_radius', 300.0),
+        'occ_near_step': _widget_float(self, 'd_occ_near_step', 2.0),
     }
     try:
         lyr = self.cmb_dem.currentLayer()
@@ -138,10 +142,6 @@ def project_capture_global_relief(self):
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_project_state.py:138")
     try:
-        out['wire_mode'] = int(self.combo_wire_mode.currentData()) if self.combo_wire_mode.currentData() is not None else int(self.combo_wire_mode.currentIndex())
-    except Exception as _qcv_exc:
-        _qcv_suppress(_qcv_exc, "core/_project_state.py:142")
-    try:
         out['dem_color'] = _color_hex(getattr(self, '_dem_color', QColor(255, 255, 0, 220)))
     except Exception:
         out['dem_color'] = '#dcffff00'
@@ -150,6 +150,11 @@ def project_capture_global_relief(self):
         out['drape_layer_id'] = str(lyr.id()) if lyr is not None else ''
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_project_state.py:151")
+    try:
+        lyr = self.cmb_occ_dem.currentLayer()
+        out['occ_dem_layer_id'] = str(lyr.id()) if lyr is not None else ''
+    except Exception:
+        pass
     return out
 
 
@@ -159,9 +164,13 @@ def project_save_global_relief(self):
     state = project_state_read(self)
     previous = dict(state.get('terrain') or {})
     current = project_capture_global_relief(self)
-    # A PDV-specific mode must not overwrite the project default mode.
+
     if _widget_bool(self, 'cb_relief_specific_pdv', False):
-        current['relief_mode'] = str(previous.get('relief_mode') or current.get('relief_mode') or 'none')
+        from ._relief_modes import restore_relief
+        mode, occlusion = restore_relief(previous.get('relief_mode'),
+                                         previous.get('terrain_occlusion'),
+                                         previous.get('wire_mode'))
+        current.update(relief_mode=mode, terrain_occlusion=occlusion)
     state['terrain'] = current
     return project_state_write(self, state)
 
@@ -202,7 +211,7 @@ def project_apply_global_relief(self, terrain, include_mode=True):
             _qcv_suppress(exc, 'core/_project_state.py:restore-dem')
         if include_mode:
             try:
-                self._set_relief_mode_id(str(terrain.get('relief_mode') or 'none'))
+                self._set_relief_mode_id(terrain.get('relief_mode'), terrain.get('terrain_occlusion'), terrain.get('wire_mode'))
             except Exception as exc:
                 _qcv_suppress(exc, 'core/_project_state.py:restore-mode')
         bools = {
@@ -210,6 +219,7 @@ def project_apply_global_relief(self, terrain, include_mode=True):
             'cb_wire_dashed': 'wire_dashed',
             'cb_curvature': 'curvature',
             'cb_sky_dashed': 'sky_dashed',
+            'cb_occ_separate': 'occ_separate',
         }
         for name, key in bools.items():
             if key in terrain:
@@ -226,6 +236,8 @@ def project_apply_global_relief(self, terrain, include_mode=True):
             'd_eps': 'eps',
             'd_az_step': 'az_step',
             'd_rad_step': 'rad_step',
+            'd_occ_near_radius': 'occ_near_radius',
+            'd_occ_near_step': 'occ_near_step',
         }
         for name, key in nums.items():
             if key in terrain:
@@ -251,7 +263,7 @@ def project_apply_global_relief(self, terrain, include_mode=True):
                 self._sky_color = QColor(self._dem_color)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_project_state.py:252")
-        # Raster drape is project-global as well.
+
         try:
             drape_lid = str(terrain.get('drape_layer_id') or '')
             drape_layer = QgsProject.instance().mapLayer(drape_lid) if drape_lid else None
@@ -260,6 +272,16 @@ def project_apply_global_relief(self, terrain, include_mode=True):
             _set_checked(getattr(self, 'cb_drape_rasters', None), bool(terrain.get('drape_enabled', False) and drape_layer is not None))
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_project_state.py:261")
+        try:
+            mask_id = str(terrain.get('occ_dem_layer_id') or '')
+            mask_layer = QgsProject.instance().mapLayer(mask_id) if mask_id else None
+            if getattr(self, 'cmb_occ_dem', None) is not None:
+                self.cmb_occ_dem.setLayer(mask_layer)
+            if bool(terrain.get('occ_separate')) and mask_layer is None:
+                _set_checked(getattr(self,'cb_occ_separate',None), False)
+            self.cmb_occ_dem.setEnabled(bool(getattr(self,'cb_occ_separate',None) and self.cb_occ_separate.isChecked()))
+        except Exception as exc:
+            _qcv_suppress(exc,'core/_project_state.py:restore-masking-raster')
         try:
             self._sync_relief_mode_controls()
         except Exception as _qcv_exc:
@@ -286,6 +308,9 @@ def project_camera_layer_changed(self, layer=None):
 
 def project_restore_global_state(self):
     state = project_state_read(self)
+    terrain = state.get('terrain') or {}
+    if 'use_dem_z' not in terrain:
+        _set_checked(getattr(self, 'cb_use_dem_z', None), True)
     if not state:
         return False
     prev = bool(getattr(self, '_restoring_project_state', False))
@@ -299,7 +324,7 @@ def project_restore_global_state(self):
                     self.cmb_camera.setLayer(camera_layer)
             except Exception as exc:
                 _qcv_suppress(exc, 'core/_project_state.py:restore-camera-layer')
-        project_apply_global_relief(self, state.get('terrain') or {}, include_mode=True)
+        project_apply_global_relief(self, terrain, include_mode=True)
         theme = str(state.get('base_theme') or '')
         combo = getattr(self, 'cmb_qgis_theme', None)
         if combo is not None and theme:
@@ -314,8 +339,8 @@ def project_restore_global_state(self):
                     old = combo.blockSignals(True)
                     combo.setCurrentIndex(idx)
                     combo.blockSignals(old)
-                # Migration path: old projects had a remembered theme but no
-                # project-level base layer snapshot yet. Build it once.
+
+
                 if (not bool(state.get('base_styles_initialized', False)) or not list(state.get('base_layers') or [])) and hasattr(self, 'apply_qgis_theme_to_overlays'):
                     self.apply_qgis_theme_to_overlays(scope='base')
             except Exception as exc:
@@ -326,12 +351,9 @@ def project_restore_global_state(self):
 
 
 def project_seed_from_legacy_pdv(self, legacy_settings=None, legacy_theme=''):
-    """One-time migration when opening a project that uses the legacy state schema.
 
-    A partial v5 state may already exist because the camera combo emitted a
-    layerChanged signal during dock construction. Merge missing legacy values
-    instead of treating that partial state as a completed migration.
-    """
+
+
     existing = project_state_read(self)
     if existing.get('terrain') and ('base_theme' in existing):
         return False
@@ -348,7 +370,7 @@ def project_seed_from_legacy_pdv(self, legacy_settings=None, legacy_theme=''):
         terrain['relief_mode'] = str(old.get('relief_mode') or 'none')
     for key_src, key_dst in (
         ('cb_use_dem_z', 'use_dem_z'), ('cb_curvature', 'curvature'),
-        ('d_earth_radius_km', 'earth_radius_km'), ('d_rad_step', 'dem_step'),
+        ('d_earth_radius_km', 'earth_radius_km'), ('spin_dem_step', 'dem_step'), ('d_rad_step', 'rad_step'),
     ):
         if key_src in old:
             terrain[key_dst] = old[key_src]
@@ -366,7 +388,7 @@ def project_relief_specific_toggled(self, checked):
                 prev = bool(getattr(self, '_restoring_project_state', False))
                 self._restoring_project_state = True
                 try:
-                    self._set_relief_mode_id(str(terrain.get('relief_mode') or 'none'))
+                    self._set_relief_mode_id(terrain.get('relief_mode'), terrain.get('terrain_occlusion'), terrain.get('wire_mode'))
                 finally:
                     self._restoring_project_state = prev
         fid = getattr(self, '_camera_current_fid', None)
@@ -381,8 +403,8 @@ def project_relief_control_changed(self, *_args):
     if getattr(self, '_restoring_project_state', False):
         return
     project_save_global_relief(self)
-    # The relief mode itself may be a PDV override. Persist it immediately so
-    # switching viewpoint or closing/reopening the dock never loses it.
+
+
     if _widget_bool(self, 'cb_relief_specific_pdv', False):
         try:
             fid = getattr(self, '_camera_current_fid', None)

@@ -8,9 +8,9 @@ from qgis.PyQt.QtGui import QImage, QImageIOHandler, QImageReader
 from ._log import qcv_log
 
 _MIB = 1024 * 1024
-_DEFAULT_PROXY_MAX_PIXELS = 16_000_000   
-_DEFAULT_PROXY_MAX_DIM = 12_000          
-_DIRECT_SCALED_MAX_PIXELS = 24_000_000   
+_DEFAULT_PROXY_MAX_PIXELS = 16_000_000
+_DEFAULT_PROXY_MAX_DIM = 12_000
+_DIRECT_SCALED_MAX_PIXELS = 24_000_000
 
 
 class PhotoReadError(RuntimeError):
@@ -123,7 +123,7 @@ def _enough_memory_for_large_read(decoded_bytes: int) -> bool:
         snap = memory_snapshot()
         avail = int(getattr(snap, 'available_bytes', 0) or 0)
         if avail <= 0:
-            return True  
+            return True
 
         reserve = max(768 * _MIB, int(decoded_bytes * 1.75))
         return avail > reserve
@@ -172,12 +172,9 @@ def read_qimage(path: str, width: int | None = None, height: int | None = None,
 
 
 def read_qimage_region(path: str, x: int, y: int, width: int, height: int) -> QImage:
-    """Read a native-resolution rectangular region without creating a full-size QImage.
 
-    The coordinates are expressed in source-image pixels.  This helper is intended for
-    interactive inspection tools (for example the monoplotting magnifier), where loading
-    the whole photograph would defeat the proxy/memory safeguards used elsewhere.
-    """
+
+
     path = str(path or '')
     if not path or not os.path.exists(path):
         raise FileNotFoundError(path)

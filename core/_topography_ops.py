@@ -5,15 +5,15 @@ import numpy as np
 from qgis.core import QgsPointXY
 from ..projector import build_camera_context, project_points_batch
 
-Segment2D = Tuple[Tuple[float, float], Tuple[float, float]]   
-Polyline2D = List[Tuple[float, float]]                        
+Segment2D = Tuple[Tuple[float, float], Tuple[float, float]]
+Polyline2D = List[Tuple[float, float]]
 
 
 def effective_radius(R_earth: float = 6370000.0, k: float = 1.0/6.0, enabled: bool = True) -> float:
 
     if not enabled:
-        return float('inf')  
-    k = max(-0.5, min(0.49, float(k)))  
+        return float('inf')
+    k = max(-0.5, min(0.49, float(k)))
     return R_earth / (1.0 - k)
 
 def curvature_drop(d: np.ndarray, R_eff: float) -> np.ndarray:
@@ -34,10 +34,10 @@ def build_adaptive_grid(
     n = int(math.ceil(maxdist / s0))
     xs = np.linspace(-n * s0, n * s0, 2 * n + 1)
     ys = np.linspace(-n * s0, n * s0, 2 * n + 1)
-    X, Y = np.meshgrid(xs, ys)  
+    X, Y = np.meshgrid(xs, ys)
     L1 = np.abs(X) + np.abs(Y)
-    rings = np.floor(L1 / D).astype(np.int32)  
-    stride = np.left_shift(1, np.clip(rings, 0, 20))  
+    rings = np.floor(L1 / D).astype(np.int32)
+    stride = np.left_shift(1, np.clip(rings, 0, 20))
     M, N = X.shape
     row_idx = np.arange(M).reshape(-1, 1).repeat(N, axis=1)
     col_idx = np.arange(N).reshape(1, -1).repeat(M, axis=0)
@@ -49,7 +49,7 @@ def build_adaptive_grid(
 
 def build_radial_distances(d_step_min: float, maxdist: float) -> np.ndarray:
 
-    d_step_min = max(0.5, float(d_step_min))
+    d_step_min = max(1.0, float(d_step_min))
     maxdist = max(d_step_min, float(maxdist))
     vals = []
     d = d_step_min
@@ -112,7 +112,7 @@ def sample_dem_Z_optimized(
 def project_points(
     cam_pt_xy: Tuple[float,float], cam_z: float,
     pts_xy: np.ndarray, z_tgt: np.ndarray,
-    projector,                       
+    projector,
     proj_name: str, width: int, height: int,
     yaw: float, pitch: float, roll: float,
     HFOV: float, VFOV: float, is360: bool,
@@ -124,7 +124,7 @@ def project_points(
         x, y = pts_xy[i, 0], pts_xy[i, 1]
         uv = projector(
             QgsPointXY(cx, cy), cam_z,
-            QgsPointXY(x, y), None,  
+            QgsPointXY(x, y), None,
             proj_name, width, height, yaw, pitch, roll, HFOV, VFOV, is360,
             dist_max=dist_max, z_tgt=float(z_tgt[i]), z_sampler=None
         )
@@ -132,6 +132,72 @@ def project_points(
             uvs[i, 0] = uv[0]
             uvs[i, 1] = uv[1]
     return uvs
+
+def terrain_node_visibility(X, Y, Z, cam_z, horizon_data, eps_deg=0.02):
+
+
+
+    X, Y, Z = np.broadcast_arrays(np.asarray(X), np.asarray(Y), np.asarray(Z))
+    result = np.zeros(X.shape, dtype=bool)
+    az_bins = np.asarray(horizon_data.get('az_bins'), dtype=np.float64)
+    d_values = np.asarray(horizon_data.get('d_values'), dtype=np.float64)
+    el_cummax = np.asarray(horizon_data.get('el_cummax'), dtype=np.float64)
+    if (az_bins.size < 2 or d_values.size == 0 or el_cummax.shape !=
+            (az_bins.size, d_values.size)):
+        return result
+    valid = np.isfinite(X) & np.isfinite(Y) & np.isfinite(Z)
+    if not valid.any():
+        return result
+    xv = X[valid]; yv = Y[valid]; zv = Z[valid]
+    dist = np.hypot(xv, yv)
+    az = np.degrees(np.arctan2(xv, yv))
+    amin = float(az_bins[0]); amax = float(az_bins[-1])
+    az_un = amin + ((az - amin) % 360.0)
+
+    in_range = (az_un >= amin) & (az_un <= amax)
+    fraction = np.clip((az_un - amin) / max(amax - amin, 1e-9), 0, 1) * (az_bins.size - 1)
+    left = np.floor(fraction).astype(np.int64)
+    right = np.minimum(left + 1, az_bins.size - 1)
+    jdist = np.searchsorted(d_values, dist, side='left') - 1
+    in_front = jdist >= 0
+    jdist = np.clip(jdist, 0, d_values.size - 1)
+
+    envelope = np.maximum(el_cummax[left, jdist], el_cummax[right, jdist])
+    elev = np.degrees(np.arctan2(zv - float(cam_z), np.maximum(dist, 1e-9)))
+    keep = in_range & np.isfinite(elev) & ((~in_front) | (~np.isfinite(envelope)) |
+        (elev >= envelope - float(eps_deg)))
+    result[valid] = keep
+    return result
+
+
+def clip_visible_edge(uv_a, uv_b, xyz_a, xyz_b, vis_a, vis_b,
+                      cam_z, horizon_data, eps_deg):
+    if not (vis_a or vis_b):
+        return None
+    if vis_a and vis_b:
+        return (uv_a, uv_b)
+
+    a = np.asarray(xyz_a, dtype=np.float64)
+    b = np.asarray(xyz_b, dtype=np.float64)
+    visible_t = 0.0 if vis_a else 1.0
+    hidden_t = 1.0 if vis_a else 0.0
+    for _ in range(7):
+        mid = 0.5 * (visible_t + hidden_t)
+        xyz = a + (b - a) * mid
+        ok = bool(terrain_node_visibility(
+            np.array([xyz[0]]), np.array([xyz[1]]),
+            np.array([xyz[2]]), cam_z, horizon_data, eps_deg=eps_deg)[0])
+        if ok:
+            visible_t = mid
+        else:
+            hidden_t = mid
+    uv0 = np.asarray(uv_a, dtype=np.float64)
+    uv1 = np.asarray(uv_b, dtype=np.float64)
+    mid_uv = tuple((uv0 + (uv1 - uv0) * visible_t).tolist())
+    if vis_a:
+        return (uv_a, mid_uv)
+    return (mid_uv, uv_b)
+
 
 def _draw_dem_wireframe_sparse_adaptive(
     cam_xy: Tuple[float,float], cam_z: float,
@@ -215,53 +281,31 @@ def _draw_dem_wireframe_sparse_adaptive(
         uv = project_points_batch(ctx, pts_world[ids], Zn[ids], dist_max=float(maxdist))
         if uv.shape[0] == ids.size:
             U[ids] = uv[:,0]; V[ids] = uv[:,1]
-    horizon_visible = None
-    if horizon_data is not None and int(wire_mode) != 0:
-        try:
-            az_bins = np.asarray(horizon_data.get('az_bins'), dtype=np.float64)
-            d_values = np.asarray(horizon_data.get('d_values'), dtype=np.float64)
-            el_cummax = np.asarray(horizon_data.get('el_cummax'), dtype=np.float64)
-            n_bins = int(az_bins.size); n_dist = int(d_values.size)
-            if n_bins > 0 and n_dist > 0 and el_cummax.ndim == 2 and el_cummax.shape[0] >= n_bins and el_cummax.shape[1] >= n_dist:
-                az = np.degrees(np.arctan2(Xn, Yn))
-                elev = np.degrees(np.arctan2(Zn - float(cam_z), np.maximum(dist, 1e-9)))
-                az_min = float(horizon_data.get('az_min', az_bins[0])); az_max = float(horizon_data.get('az_max', az_bins[-1]))
-                center = 0.5 * (az_min + az_max)
-                az_un = center + (((az - center) + 180.0) % 360.0) - 180.0
-                if az_max > az_min and n_bins > 1:
-                    frac = np.clip((az_un - az_min) / (az_max - az_min), 0.0, 1.0)
-                    iaz = np.rint(frac * float(n_bins - 1)).astype(np.int64)
-                else:
-                    iaz = np.zeros(count, dtype=np.int64)
-                jdist = np.searchsorted(d_values, dist, side='left') - 1
-                has_front = jdist >= 0
-                jclip = np.clip(jdist, 0, n_dist - 1)
-                env = el_cummax[iaz, jclip]
-                horizon_visible = valid & ((~has_front) | (~np.isfinite(env)) | (elev >= (env - float(visibility_eps_deg))))
-                horizon_visible &= np.isfinite(elev)
-        except Exception:
-            horizon_visible = None
 
-    if int(wire_mode) == 2 and horizon_visible is None:
+    if horizon_data is None:
         return []
+    horizon_visible = terrain_node_visibility(
+        Xn, Yn, Zn, float(cam_z), horizon_data,
+        eps_deg=min(max(0.0, float(visibility_eps_deg)), 0.03)
+    ) & valid
 
     def node_ok(q):
-        if not valid[q]:
-            return False
-        if horizon_visible is None or int(wire_mode) == 0:
-            return True
-        return bool(horizon_visible[q])
+        return bool(valid[q] and horizon_visible[q])
     segs = []
     def append_pair(a, b):
         ua,va,ub,vb = float(U[a]),float(V[a]),float(U[b]),float(V[b])
         if not (math.isfinite(ua) and math.isfinite(va) and math.isfinite(ub) and math.isfinite(vb)):
             return
-        if int(wire_mode) != 0 and horizon_visible is not None:
-            vaa = node_ok(a); vbb = node_ok(b)
-            keep = (vaa and vbb) if int(wire_mode) == 2 else (vaa or vbb)
-            if not keep:
-                return
-        segs.append(((ua,va),(ub,vb)))
+        vaa = node_ok(a); vbb = node_ok(b)
+        if int(wire_mode) == 2 and not (vaa and vbb):
+            return
+        edge = clip_visible_edge(
+            (ua, va), (ub, vb),
+            (Xn[a], Yn[a], Zn[a]), (Xn[b], Yn[b], Zn[b]),
+            vaa, vbb, cam_z, horizon_data,
+            eps_deg=min(max(0.0, float(visibility_eps_deg)), 0.03))
+        if edge is not None:
+            segs.append(edge)
 
     start = 0
     while start < count:
@@ -303,13 +347,29 @@ def draw_dem_wireframe(
     k_refraction: float = 1.0/6.0
 ) -> List[Segment2D]:
 
-    R_eff = effective_radius(R_earth, k_refraction, enabled=curvature_enabled)
-    _n_est = int(math.ceil(float(maxdist) / max(0.1, float(base_spacing))))
-    _dense_cells_est = int(2 * _n_est + 1) ** 2
-    _proj_upper = str(proj_name or '').strip().upper()
-    _is_panorama = _proj_upper in ('EQUIRECT', 'EQUIRECTANGULAR', 'CYLINDRICAL')
 
-    if _is_panorama and _dense_cells_est > 1200000:
+    try:
+        maxdist = float(maxdist)
+        base_spacing = float(base_spacing)
+        if not (math.isfinite(maxdist) and math.isfinite(base_spacing)) or maxdist <= 0:
+            return []
+    except (TypeError, ValueError, OverflowError):
+        return []
+    base_spacing = max(0.5, base_spacing)
+
+
+    _max_half_side = 800
+    if maxdist / base_spacing > _max_half_side:
+        base_spacing = max(base_spacing, maxdist / _max_half_side * 1.000001)
+        if D_adapt is not None and math.isfinite(float(D_adapt)):
+            D_adapt = max(float(D_adapt), 100.0 * base_spacing)
+
+    R_eff = effective_radius(R_earth, k_refraction, enabled=curvature_enabled)
+    _n_est = int(math.ceil(maxdist / base_spacing))
+    _dense_cells_est = int(2 * _n_est + 1) ** 2
+
+
+    if _dense_cells_est > 1200000:
         return _draw_dem_wireframe_sparse_adaptive(
             cam_xy=cam_xy, cam_z=cam_z, proj_name=proj_name, width=width, height=height,
             yaw=yaw, pitch=pitch, roll=roll, HFOV=HFOV, VFOV=VFOV, is360=is360,
@@ -343,53 +403,12 @@ def draw_dem_wireframe(
             U[ii, jj] = uv[:, 0]
             V[ii, jj] = uv[:, 1]
 
-    horizon_visible = None
-    if horizon_data is not None and int(wire_mode) != 0:
-        try:
-            az_bins = np.asarray(horizon_data.get('az_bins'), dtype=np.float64)
-            d_values = np.asarray(horizon_data.get('d_values'), dtype=np.float64)
-            el_cummax = np.asarray(horizon_data.get('el_cummax'), dtype=np.float64)
-            n_bins = int(az_bins.size)
-            n_dist = int(d_values.size)
-            if n_bins > 0 and n_dist > 0 and el_cummax.ndim == 2 and el_cummax.shape[0] >= n_bins and el_cummax.shape[1] >= n_dist:
-                dist = np.hypot(X, Y)
-                az = np.degrees(np.arctan2(X, Y))
-                elev = np.degrees(np.arctan2(Z - float(cam_z), np.maximum(dist, 1e-9)))
-                az_min = float(horizon_data.get('az_min', az_bins[0]))
-                az_max = float(horizon_data.get('az_max', az_bins[-1]))
-                center = 0.5 * (az_min + az_max)
-                az_un = center + (((az - center) + 180.0) % 360.0) - 180.0
-                if az_max > az_min and n_bins > 1:
-                    frac = np.clip((az_un - az_min) / (az_max - az_min), 0.0, 1.0)
-                    iaz = np.rint(frac * float(n_bins - 1)).astype(np.int64)
-                else:
-                    iaz = np.zeros(X.shape, dtype=np.int64)
-                jdist = np.searchsorted(d_values, dist, side='left') - 1
-                has_front = jdist >= 0
-                jclip = np.clip(jdist, 0, n_dist - 1)
-                env = el_cummax[iaz, jclip]
-                horizon_visible = valid_nodes & ((~has_front) | (~np.isfinite(env)) | (elev >= (env - float(visibility_eps_deg))))
-                horizon_visible &= np.isfinite(elev)
-        except Exception:
-            horizon_visible = None
-
-    if int(wire_mode) == 2 and horizon_visible is None:
+    if horizon_data is None:
         return []
-
-    def _node_vis(i: int, j: int) -> bool:
-        if horizon_visible is not None:
-            return bool(horizon_visible[i, j])
-        if visibility_test is None:
-            return True
-        if not valid_nodes[i, j]:
-            return False
-        try:
-            x = float(cam_xy[0] + X[i, j])
-            y = float(cam_xy[1] + Y[i, j])
-            z = float(Z[i, j])
-            return bool(visibility_test(x, y, z))
-        except Exception:
-            return True
+    horizon_visible = terrain_node_visibility(
+        X, Y, Z, float(cam_z), horizon_data,
+        eps_deg=min(max(0.0, float(visibility_eps_deg)), 0.03)
+    ) & valid_nodes
 
     def _append_run(indices, fixed_index: int, horizontal: bool):
         if len(indices) < 2:
@@ -409,24 +428,17 @@ def draw_dem_wireframe(
             if not (np.isfinite(ua) and np.isfinite(va) and np.isfinite(ub) and np.isfinite(vb)):
                 continue
 
-            keep = True
-            if (visibility_test is not None or horizon_visible is not None) and wire_mode != 0:
-                vis_a = _node_vis(ia, ja)
-                vis_b = _node_vis(ib, jb)
-                keep = bool(vis_a or vis_b)
-                if (not keep) and valid_nodes[ia, ja] and valid_nodes[ib, jb]:
-                    mx = 0.5 * (float(cam_xy[0] + X[ia, ja]) + float(cam_xy[0] + X[ib, jb]))
-                    my = 0.5 * (float(cam_xy[1] + Y[ia, ja]) + float(cam_xy[1] + Y[ib, jb]))
-                    mz = 0.5 * (float(Z[ia, ja]) + float(Z[ib, jb]))
-                    try:
-                        keep = bool(visibility_test(mx, my, mz))
-                    except Exception:
-                        keep = False
-                if wire_mode == 2:
-                    keep = bool(vis_a and vis_b)
-
-            if keep:
-                segs.append(((float(ua), float(va)), (float(ub), float(vb))))
+            vaa = bool(horizon_visible[ia, ja]); vbb = bool(horizon_visible[ib, jb])
+            if int(wire_mode) == 2 and not (vaa and vbb):
+                continue
+            edge = clip_visible_edge(
+                (float(ua), float(va)), (float(ub), float(vb)),
+                (X[ia, ja], Y[ia, ja], Z[ia, ja]),
+                (X[ib, jb], Y[ib, jb], Z[ib, jb]),
+                vaa, vbb, cam_z, horizon_data,
+                eps_deg=min(max(0.0, float(visibility_eps_deg)), 0.03))
+            if edge is not None:
+                segs.append(edge)
 
 
     for i in range(M):
@@ -469,7 +481,7 @@ def draw_dem_horizon(
             x = cx + d * math.sin(th)
             y = cy + d * math.cos(th)
             z = float(z_sampler(QgsPointXY(x, y)))
-            z -= float(curvature_drop(np.asarray([d]), R_eff)[0])  
+            z -= float(curvature_drop(np.asarray([d]), R_eff)[0])
             elev = math.degrees(math.atan2(z - cam_z, d))
             if elev >= alpha_max:
                 alpha_max = elev
@@ -496,7 +508,7 @@ def draw_dem_ridgelines(
     maxdist: float,
     z_sampler,
     base_spacing: float,
-    near_dist_for_ridges: float = 10000.0,  
+    near_dist_for_ridges: float = 10000.0,
     angle_deg: float = 2.0,
     visibility_test=None,
     curvature_enabled: bool = True,
@@ -529,19 +541,19 @@ def draw_dem_ridgelines(
     M, N = Z.shape
     for i in range(1, M - 1):
         for j in range(1, N - 1):
-            if not np.isfinite(Z[i, j]): 
+            if not np.isfinite(Z[i, j]):
                 continue
             x = cx + X[i, j]; y = cy + Y[i, j]; zc = Z[i, j]
             vx, vy, vz = (cx - x), (cy - y), (cam_z - zc)
             vnorm = math.sqrt(vx*vx + vy*vy + vz*vz)
-            if vnorm < 1e-6: 
+            if vnorm < 1e-6:
                 continue
             vx /= vnorm; vy /= vnorm; vz /= vnorm
             if not (np.isfinite(nX[i, j]) and np.isfinite(nY[i, j])):
                 continue
             nx, ny, nz = (-nX[i, j], -nY[i, j], 1.0)
             nnorm = math.sqrt(nx*nx + ny*ny + nz*nz)
-            if nnorm < 1e-6: 
+            if nnorm < 1e-6:
                 continue
             nx /= nnorm; ny /= nnorm; nz /= nnorm
             dot = max(-1.0, min(1.0, nx*vx + ny*vy + nz*vz))
@@ -551,9 +563,9 @@ def draw_dem_ridgelines(
             if beta < thres:
                 for di, dj in [(0, 1), (1, 0)]:
                     ii, jj = i + di, j + dj
-                    if ii >= M or jj >= N: 
+                    if ii >= M or jj >= N:
                         continue
-                    if not np.isfinite(Z[ii, jj]): 
+                    if not np.isfinite(Z[ii, jj]):
                         continue
                     uv1 = projector(
                         QgsPointXY(cx, cy), cam_z,

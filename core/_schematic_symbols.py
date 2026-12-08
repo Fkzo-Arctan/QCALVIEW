@@ -14,7 +14,7 @@ from qgis.core import QgsPointXY, QgsWkbTypes
 
 try:
     from qgis.PyQt.QtSvg import QSvgRenderer
-except Exception:  
+except Exception:
     QSvgRenderer = None
 from ..projector import build_camera_context, project_points_batch
 from ._schematic_math import _DeterministicVisualRandom, deterministic_noise, resample_polyline
@@ -450,6 +450,9 @@ class SymbolBuildContext:
         return raw
 
 class SymbolLibrary:
+
+
+
     def __init__(self, plugin_dir: str):
         self.plugin_dir = os.path.abspath(plugin_dir)
         self.root = os.path.join(self.plugin_dir, "resources", "symbols")
@@ -458,43 +461,67 @@ class SymbolLibrary:
 
     def reload(self) -> None:
         defs: Dict[str, Dict[str, Any]] = {}
-        if os.path.isdir(self.root):
-            for name in sorted(os.listdir(self.root)):
-                if not name.lower().endswith(".json"):
+        def load_from(root, collection_id=None):
+            if not os.path.isdir(root):
+                return
+            for name in sorted(os.listdir(root)):
+                if not name.lower().endswith('.json'):
                     continue
-                path = os.path.join(self.root, name)
+                path = os.path.join(root, name)
                 try:
-                    with open(path, "r", encoding="utf-8") as fh:
+                    with open(path, 'r', encoding='utf-8') as fh:
                         data = json.load(fh)
-                    sid = str(data.get("id", "") or "").strip()
-                    if not sid:
+                    sid = str(data.get('id', '') or '').strip()
+                    if not sid or sid in defs:
                         continue
-                    data["_path"] = path
+                    if collection_id and not sid.startswith(collection_id + '.'):
+                        continue
+                    data['_path'] = path
+                    data['_root'] = root
+                    data['_collection'] = collection_id or 'core'
                     defs[sid] = data
                 except Exception as _qcv_exc:
-                    _qcv_suppress(_qcv_exc, "core/_schematic_symbols.py:510")
-                    continue
+                    _qcv_suppress(_qcv_exc, 'core/_schematic_symbols.py:SymbolLibrary.reload')
+        load_from(self.root)
+        try:
+            from ..modules.collections import CollectionManager
+            manager = CollectionManager()
+            for collection in manager.discover(enabled_only=True):
+                load_from(str(collection.directory / 'symbols'), collection.identifier)
+        except Exception as _qcv_exc:
+
+            _qcv_suppress(_qcv_exc, 'core/_schematic_symbols.py:collections')
         self._defs = defs
 
     def definitions(self) -> List[Dict[str, Any]]:
         return [self._defs[k] for k in sorted(
             self._defs,
             key=lambda x: (
-                str(self._defs[x].get("category", "") or "").lower(),
-                str(self._defs[x].get("name", x)).lower(),
+                str(self._defs[x].get('category', '') or '').lower(),
+                str(self._defs[x].get('name', x)).lower(),
             ),
         )]
 
     def get(self, symbol_id: str) -> Optional[Dict[str, Any]]:
-        return self._defs.get(str(symbol_id or ""))
+        return self._defs.get(str(symbol_id or ''))
 
     def asset_path(self, definition: Dict[str, Any], rel: str) -> str:
-        rel = str(rel or "").strip()
+        rel = str(rel or '').strip()
         if not rel:
-            return ""
+            return ''
+        root = os.path.abspath(str(definition.get('_root') or self.root))
         if os.path.isabs(rel):
+
+            if definition.get('_collection', 'core') != 'core':
+                return ''
             return rel
-        return os.path.normpath(os.path.join(self.root, rel))
+        try:
+            path = os.path.abspath(os.path.join(root, rel))
+            if os.path.commonpath((root, path)) != root:
+                return ''
+            return path
+        except (ValueError, OSError):
+            return ''
 
 
 _LIBRARY_CACHE: Dict[str, SymbolLibrary] = {}
@@ -1141,7 +1168,7 @@ def _points_in_polygon_grid(ring: Sequence[Tuple[float, float]], spacing: float,
     minx, maxx = min(xs), max(xs); miny, maxy = min(ys), max(ys)
     step = max(0.25, float(spacing))
 
-    rnd = _DeterministicVisualRandom(int(seed) & 0xFFFFFFFF)  
+    rnd = _DeterministicVisualRandom(int(seed) & 0xFFFFFFFF)
     out: List[Tuple[float, float]] = []
     row = 0
     y = miny + step * 0.5
@@ -1160,14 +1187,9 @@ def _points_in_polygon_grid(ring: Sequence[Tuple[float, float]], spacing: float,
 
 def _points_in_polygon_grid_spread(ring: Sequence[Tuple[float, float]], spacing: float, seed: int,
                                    jitter_ratio: float, limit: int, camera_xy=None, maxdist=None) -> List[Tuple[float, float]]:
-    """Return a deterministic, spatially spread set of points inside a polygon.
 
-    The historical implementation stopped as soon as ``limit`` points had been found,
-    scanning from the lower-left corner of the polygon bbox.  On kilometre-scale polygons
-    this could consume the whole instance budget far away from the viewpoint, leaving the
-    actually visible part empty.  This variant adapts the grid step to the visible bbox,
-    evaluates the whole affordable grid and then samples it evenly.
-    """
+
+
     pts = [(float(x), float(y)) for x, y in ring]
     if len(pts) < 3 or int(limit) <= 0:
         return []
@@ -1187,10 +1209,7 @@ def _points_in_polygon_grid_spread(ring: Sequence[Tuple[float, float]], spacing:
     if maxx <= minx or maxy <= miny:
         return []
 
-    # Approximate the polygon area with the shoelace formula.  For very large
-    # polygons, increase spacing enough that the candidate set stays near the
-    # requested instance budget instead of generating hundreds of thousands of
-    # rejected/unused points.
+
     area = 0.0
     j = len(pts) - 1
     for i in range(len(pts)):
@@ -1203,7 +1222,7 @@ def _points_in_polygon_grid_spread(ring: Sequence[Tuple[float, float]], spacing:
     if int(limit) > 0:
         adaptive = math.sqrt(target_area / max(1.0, float(limit) * 1.15))
         step = max(step, adaptive)
-    # Hard safety bound for pathological sliver/bbox combinations.
+
     estimated_cells = ((maxx - minx) / step + 1.0) * ((maxy - miny) / step + 1.0)
     if estimated_cells > max(1000.0, float(limit) * 12.0):
         step *= math.sqrt(estimated_cells / max(1000.0, float(limit) * 12.0))
@@ -1212,7 +1231,7 @@ def _points_in_polygon_grid_spread(ring: Sequence[Tuple[float, float]], spacing:
     candidates: List[Tuple[float, float]] = []
     row = 0
     y = miny + step * 0.5
-    # Collect the complete affordable grid so later selection is spatially spread.
+
     while y <= maxy + 1e-9:
         x = minx + step * (0.5 if (row % 2 == 0) else 1.0)
         while x <= maxx + 1e-9:
@@ -1235,8 +1254,8 @@ def _points_in_polygon_grid_spread(ring: Sequence[Tuple[float, float]], spacing:
 
     if len(candidates) <= int(limit):
         return candidates
-    # Evenly sample row-major candidates; unlike taking the first N, this keeps
-    # representatives across the full visible polygon extent.
+
+
     n = len(candidates); out: List[Tuple[float, float]] = []
     if int(limit) == 1:
         return [candidates[n // 2]]
@@ -1681,8 +1700,6 @@ class SchematicPainterRenderer:
         top, bottom = float(np.min(pts[:, 1])), float(np.max(pts[:, 1]))
         rect = QRectF(left, top, max(1.0, right - left), max(1.0, bottom - top))
         fill, line = self._colors(primitive.role)
-
-
 
 
         if primitive.svg_path and os.path.isfile(primitive.svg_path):

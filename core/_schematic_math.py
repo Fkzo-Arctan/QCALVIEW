@@ -13,7 +13,7 @@ def clamp(value: float, lo: float, hi: float) -> float:
 
 def deterministic_noise(seed: int, count: int, amplitude: float = 1.0) -> List[float]:
 
-    rnd = _DeterministicVisualRandom(int(seed) & 0xFFFFFFFF)  
+    rnd = _DeterministicVisualRandom(int(seed) & 0xFFFFFFFF)
     amp = abs(float(amplitude))
     return [rnd.uniform(-amp, amp) for _ in range(max(0, int(count)))]
 

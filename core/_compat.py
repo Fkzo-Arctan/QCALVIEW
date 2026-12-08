@@ -20,7 +20,7 @@ from qgis.PyQt.QtCore import Qt
 
 try:
     from qgis.PyQt.QtGui import QAction, QShortcut
-except ImportError:  
+except ImportError:
     from qgis.PyQt.QtWidgets import QAction, QShortcut
 
 def _enum(root, scope_name, member_name):

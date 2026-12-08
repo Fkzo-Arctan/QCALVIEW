@@ -149,11 +149,11 @@
 p, li { white-space: pre-wrap; }
 &lt;/style&gt;&lt;/head&gt;&lt;body style=&quot;font-family:&#x27;MS Shell Dlg 2&#x27;; font-size:9pt; font-weight:400; font-style:normal;&quot;&gt;
 &lt;p style=&quot;margin:0;&quot;&gt;&lt;span style=&quot;font-size:12pt; font-weight:600;&quot;&gt;QCALVIEW — QGIS Style&lt;/span&gt;&lt;/p&gt;
-&lt;p style=&quot;margin:0;&quot;&gt;&lt;span style=&quot;font-weight:600;&quot;&gt;© 2026 Fabrice Kerzerho — ArcTan°&lt;/span&gt;&lt;/p&gt;
+&lt;p style=&quot;margin:0;&quot;&gt;&lt;span style=&quot;font-weight:600;&quot;&gt;© 2026 ArcTan°&lt;/span&gt;&lt;/p&gt;
 &lt;p&gt;&lt;br /&gt;&lt;/p&gt;
 &lt;p style=&quot;margin:0;&quot;&gt;This style was created for &lt;b&gt;QCALVIEW&lt;/b&gt;, a QGIS plugin developed for visual simulation, photographic viewpoint calibration, and landscape representation directly within QGIS.&lt;/p&gt;
 &lt;p&gt;&lt;br /&gt;&lt;/p&gt;
-&lt;p style=&quot;margin:0;&quot;&gt;&lt;b&gt;QCALVIEW is developed by Fabrice Kerzerho — ArcTan°&lt;/b&gt;&lt;/p&gt;
+&lt;p style=&quot;margin:0;&quot;&gt;&lt;b&gt;QCALVIEW is developed by ArcTan°&lt;/b&gt;&lt;/p&gt;
 &lt;p style=&quot;margin:0;&quot;&gt;Visual Simulation &amp;amp; Geomatics&lt;/p&gt;
 &lt;p style=&quot;margin:0;&quot;&gt;qcalview.com&lt;/p&gt;
 &lt;p style=&quot;margin:0;&quot;&gt;arctan.fr&lt;/p&gt;
@@ -167,14 +167,14 @@ p, li { white-space: pre-wrap; }
 &lt;p&gt;&lt;br /&gt;&lt;/p&gt;
 &lt;p style=&quot;margin:0;&quot;&gt;When redistributing this style, integrating it into another tool, or distributing a modified or derived version, retain this copyright and attribution notice and acknowledge its origin:&lt;/p&gt;
 &lt;p&gt;&lt;br /&gt;&lt;/p&gt;
-&lt;p style=&quot;margin:0;&quot;&gt;&lt;b&gt;“Based on a QCALVIEW style — Fabrice Kerzerho / ArcTan° — qcalview.com”&lt;/b&gt;&lt;/p&gt;
+&lt;p style=&quot;margin:0;&quot;&gt;&lt;b&gt;“Based on a QCALVIEW style — ArcTan° — qcalview.com”&lt;/b&gt;&lt;/p&gt;
 &lt;p&gt;&lt;br /&gt;&lt;/p&gt;
 &lt;p style=&quot;margin:0;&quot;&gt;If this work is useful to you, mentioning QCALVIEW and sharing the project helps support its visibility and continued development.&lt;/p&gt;
 &lt;p&gt;&lt;br /&gt;&lt;/p&gt;
 &lt;p style=&quot;margin:0;&quot;&gt;QCALVIEW is an independent project built for QGIS and is not an official product of the QGIS project.&lt;/p&gt;
 &lt;p style=&quot;margin:0;&quot;&gt;QCALVIEW, ArcTan° and their associated names, logos and visual identity are not licensed for unrestricted branding use under the GPL.&lt;/p&gt;
 &lt;p&gt;&lt;br /&gt;&lt;/p&gt;
-&lt;p style=&quot;margin:0;&quot;&gt;&lt;span style=&quot;font-size:8pt;&quot;&gt;QCALVIEW | Fabrice Kerzerho — ArcTan° | qcalview.com | GPL-3.0-or-later&lt;/span&gt;&lt;/p&gt;
+&lt;p style=&quot;margin:0;&quot;&gt;&lt;span style=&quot;font-size:8pt;&quot;&gt;QCALVIEW | ArcTan° | qcalview.com | GPL-3.0-or-later&lt;/span&gt;&lt;/p&gt;
 &lt;/body&gt;&lt;/html&gt;" />
   <renderer-v2 forceraster="0" referencescale="-1" symbollevels="0" enableorderby="0" type="singleSymbol">
     <symbols>

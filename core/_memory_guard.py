@@ -168,8 +168,8 @@ def _style_instance_factor(sty, lyr) -> int:
         try: gtype = int(lyr.geometryType())
         except Exception: gtype = -1
         if gen == 'billboard_svg':
-            if gtype == 2: return min(mx, 1000)  
-            if gtype == 1: return min(mx, 80)    
+            if gtype == 2: return min(mx, 1000)
+            if gtype == 1: return min(mx, 80)
             return 1
         if gen == 'vegetation_adaptive':
             if gtype == 2:
@@ -301,7 +301,6 @@ def release_stale_panorama_buffers(owner, *, aggressive: bool = False) -> int:
     if aggressive:
 
 
-
         try:
             owner._horizon = None
             owner._horizon_params = None
@@ -312,7 +311,6 @@ def release_stale_panorama_buffers(owner, *, aggressive: bool = False) -> int:
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_memory_guard.py:315")
     return int(released)
-
 
 
 def prune_base_cache_for_size(owner, width: int, height: int) -> int:
@@ -386,7 +384,7 @@ def prepare_panorama_preview(owner, requested_w: int, requested_h: int,
         dem_step = 50.0
     try:
         az_step = max(0.05, float(owner.d_az_step.value()))
-        rad_step = max(0.5, float(owner.d_rad_step.value()))
+        rad_step = max(1.0, float(owner.d_rad_step.value()))
     except Exception:
         az_step, rad_step = 0.5, 50.0
 

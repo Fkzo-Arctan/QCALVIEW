@@ -1,4 +1,4 @@
-"""QCALVIEW-local translations. Never change QGIS/Qt application translators."""
+
 from __future__ import annotations
 
 import os
@@ -23,7 +23,7 @@ def _normalise_locale(value):
 
 
 def resolve_language():
-    """Respect the effective QGIS locale, not a stale disabled override."""
+
     try:
         settings = QSettings()
         flag = settings.value('locale/overrideFlag', False)
@@ -59,11 +59,8 @@ def _placeholder_pattern(source):
 
 
 class _JsonRuntimeCatalog:
-    """Load the plugin's compiled, bundled translation map as JSON.
 
-    The editable Qt Linguist .ts file is converted to JSON at packaging time.
-    No XML is parsed within QGIS and no global translator is installed.
-    """
+
 
     def __init__(self, catalog_path, parent=None):
         self._by_context = {}
@@ -107,7 +104,7 @@ class _JsonRuntimeCatalog:
     @staticmethod
     def _apply_groups(translation, groups, match):
         values = {number: match.group(i) for i, number in enumerate(groups, 1)}
-        # A captured user string is never processed as another translation key.
+
         return re.sub(r'%([1-9][0-9]*)',
                       lambda m: values.get(int(m.group(1)), m.group()), translation)
 
@@ -124,16 +121,15 @@ class _JsonRuntimeCatalog:
             match = pattern.match(source)
             if match:
                 return self._apply_groups(translation, groups, match)
-        # Important: NO substring/phrase replacement! It corrupted mixed UI
-        # strings and could translate names, paths and user-entered content.
+
+
         return source
 
 
 def install_qcalview_translator(parent=None):
-    """Retained API name; installs NOTHING into QCoreApplication.
 
-    The TS catalog is accessed only by this module's explicit tr() helper.
-    """
+
+
     global _translation_memory, _active_language
     _active_language = resolve_language()
     _translation_memory = None
@@ -164,7 +160,7 @@ def tr(value, context=_CONTEXT):
 
 
 def translate_designer_shell(root):
-    """Translate UI-designer labels without touching combo values or GIS data."""
+
     if _active_language != 'fr' or root is None:
         return
     from qgis.PyQt.QtWidgets import QAbstractButton, QGroupBox, QLabel, QLineEdit, QTabWidget, QWidget

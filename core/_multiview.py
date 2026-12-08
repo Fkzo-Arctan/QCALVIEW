@@ -16,8 +16,8 @@ MAX_VIEWERS = 4
 
 
 def _camera_helpers():
-    # Imported lazily to avoid making the viewer module and camera module depend
-    # on each other at import time.
+
+
     from ._camera_layer_ops import _camera_collect_ui_state, _camera_apply_state
     return _camera_collect_ui_state, _camera_apply_state
 
@@ -42,12 +42,8 @@ def _apply_rect(widget, values):
 
 
 class MultiViewWindow(QDialog):
-    """Container for 1..4 existing viewer widgets.
 
-    The viewers themselves remain the source of truth. Moving from independent
-    windows to Quad View only reparents them; it does not create a second render
-    path or a second camera state.
-    """
+
 
     def __init__(self, coordinator, parent=None):
         super().__init__(parent)
@@ -217,8 +213,8 @@ class MultiViewWindow(QDialog):
         self._coordinator.schedule_persist()
 
     def closeEvent(self, event):
-        # Closing Quad View changes presentation mode only. The viewer objects are
-        # returned to independent windows and keep their camera/render state.
+
+
         try:
             self._coordinator.show_independent()
         except Exception as exc:
@@ -230,12 +226,8 @@ class MultiViewWindow(QDialog):
 
 
 class MultiViewCoordinator(QObject):
-    """Central render/state coordinator for QCALVIEW 40.22 Multi-View.
 
-    The current renderer remains single-threaded and owned by QCalViewDock. All
-    viewers therefore share the same heavy caches and are rendered sequentially.
-    This avoids multiplying QGIS/NumPy work across concurrent renderer instances.
-    """
+
 
     def __init__(self, owner):
         super().__init__(owner)
@@ -422,22 +414,26 @@ class MultiViewCoordinator(QObject):
         if fid is None:
             return False
         owner = self.owner
+        # Loading can refresh the active viewer's information, which itself
+        # takes a snapshot of the dock. Keep the intended calibration first.
+        state = dict(getattr(viewer, '_camera_state', {}) or {})
         try:
-            owner._camera_select_combo_feature_by_fid(int(fid), autoload=True)
+            if not owner._camera_select_combo_feature_by_fid(int(fid), autoload=True):
+                return False
+            if getattr(owner, '_camera_last_loaded_fid', None) != int(fid):
+                return False
         except Exception as exc:
             qcv_log(f'Multi-View: unable to load viewpoint {fid}: {exc}', 'MULTIVIEW', 'WARNING')
             return False
 
-        state = dict(getattr(viewer, '_camera_state', {}) or {})
         if state:
             _collect, apply_state = _camera_helpers()
             try:
                 apply_state(owner, state)
             except Exception as exc:
                 _qcv_suppress(exc, 'core/_multiview.py:apply-state')
-        # Always refresh the viewer base when its context is loaded. In 40.21 the
-        # single viewer could rely on the current pixmap; Multi-View cannot, since
-        # each terminal may point to a different photo/schematic source.
+
+
         try:
             if getattr(owner, 'image', None) is not None and not owner.image.isNull():
                 path = str(getattr(owner, 'photo_path', '') or '')
@@ -478,18 +474,12 @@ class MultiViewCoordinator(QObject):
         prev_internal_render = bool(getattr(self.owner, '_multiview_internal_render', False))
         self.owner._multiview_internal_render = True
         try:
-            if load:
-                self._load_viewer_context(viewer)
-            # overlay_image is a single renderer field, while each Multi-View
-            # terminal has an independent displayed overlay.  Restore the selected
-            # terminal snapshot after loading its camera/PDV context; otherwise the
-            # camera loader can leave the shared field pointing at the old viewer.
+            loaded = not load or getattr(viewer, '_pdv_fid', None) is None or self._load_viewer_context(viewer)
             try:
                 snap = getattr(viewer, '_overlay_snapshot', None)
-                if snap is not None and not snap.isNull():
-                    # Restore the renderer-global state and the actual terminal.
-                    # Generic PDV visual-state hooks may have touched the visible
-                    # overlay while the context was loading.
+                if loaded and snap is not None and not snap.isNull():
+
+
                     restored = snap.copy()
                     self.owner.overlay_image = restored
                     viewer.update_overlay(restored)
@@ -514,18 +504,24 @@ class MultiViewCoordinator(QObject):
             except Exception as exc:
                 _qcv_suppress(exc, 'core/_multiview.py:activate-render')
         self.persist_project_state()
-        return True
+        return loaded
 
     def assign_pdv(self, viewer, fid):
-        if viewer not in self.viewers:
+        if viewer not in self.viewers or self._internal:
             return False
+        fid = int(fid)
+        if self.owner.cmb_cam_feature.findData(fid) < 0:
+            return False
+
         self.capture_viewer_state(viewer)
-        try:
-            viewer._pdv_fid = int(fid)
-        except Exception:
-            return False
-        # A new PDV starts from its stored camera state, not the previous viewer draft.
-        viewer._camera_state = {}
+        if viewer._pdv_fid != fid:
+            if viewer is self.active_viewer and viewer._pdv_fid is not None:
+                from ._camera_layer_ops import _camera_capture_current_draft
+                _camera_capture_current_draft(self.owner, viewer._pdv_fid)
+            viewer._pdv_fid = fid
+            viewer._camera_state = {}
+            viewer.clear_overlay()
+            viewer._render_generation = -1
         return self.activate_viewer(viewer, load=True, render=True)
 
     def navigate(self, viewer, delta):
@@ -553,27 +549,25 @@ class MultiViewCoordinator(QObject):
 
     def save_viewer_state(self, viewer):
         if viewer not in self.viewers:
-            return
+            return False
         if self.active_viewer is not viewer:
-            self.activate_viewer(viewer, load=True, render=False)
+            if not self.activate_viewer(viewer, load=True, render=False):
+                return False
         self.capture_viewer_state(viewer)
+        success = False
         try:
-            self.owner._camera_save_current_feature()
+            success = bool(self.owner._camera_save_current_feature())
             self.capture_viewer_state(viewer)
             viewer.update_info()
         except Exception as exc:
-            qcv_log(f'Multi-View save failed: {exc}', 'MULTIVIEW', 'WARNING')
+            qcv_log(f'Multi-View save failed: {exc}', 'MULTIVIEW', 'CRITICAL')
         self.persist_project_state()
+        return success
 
     def notify_camera_interaction(self):
-        """Capture the active viewer camera without invalidating other viewers.
 
-        Camera controls (azimuth, pitch, roll, FOV, offsets, etc.) belong to the
-        active terminal. The normal QCALVIEW render scheduler refreshes that one
-        viewer. Secondary viewers are deliberately left untouched: they have
-        independent temporary camera states and re-rendering them would waste CPU
-        while the user is adjusting only one viewpoint.
-        """
+
+
         if self._internal or self.active_viewer is None:
             return
         self.capture_viewer_state(self.active_viewer)
@@ -589,15 +583,9 @@ class MultiViewCoordinator(QObject):
         self.request_scene_refresh(reason=reason)
 
     def _secondary_auto_allowed(self):
-        """Return whether inactive viewers may be refreshed automatically.
 
-        A panoramic raster drape is the heaviest preview path and already builds a
-        depth mesh plus vector geometry.  In that configuration R5 could still launch
-        a low-quality render for every inactive viewer after a scene change.  Those
-        renders are sequential, but they keep large Qt/NumPy allocations cycling in
-        one event-loop burst.  R6 leaves inactive views stale instead; activating or
-        explicitly refreshing a viewer renders it normally.
-        """
+
+
         try:
             txt=str(self.owner.cmb_proj.currentText()).strip().upper()
             pano=txt in ('EQUIRECT','EQUIRECTANGULAR','CYLINDRICAL')
@@ -614,14 +602,9 @@ class MultiViewCoordinator(QObject):
         return True
 
     def _secondary_high_allowed(self):
-        """Return whether inactive viewers may receive an automatic HQ refinement.
 
-        Panoramic rendering is the heavy path (terrain/raster drape, z-buffer and
-        adaptive mesh projection).  Re-rendering every inactive panorama at HQ after
-        each scene edit gives little interactive benefit and can push QGIS into a
-        native allocation failure on Windows.  The active viewer is still rendered at
-        the user's normal quality; an inactive viewer gets full quality when activated.
-        """
+
+
         try:
             txt=str(self.owner.cmb_proj.currentText()).strip().upper()
             if txt in ('EQUIRECT','EQUIRECTANGULAR','CYLINDRICAL'):
@@ -646,9 +629,8 @@ class MultiViewCoordinator(QObject):
         if len(self.viewers) <= 1:
             return
         self.scene_generation += 1
-        # Active view is rendered by the normal QCALVIEW scheduler. Cancel any
-        # obsolete secondary queue, then let the active refresh win the event loop
-        # before starting cheap secondary work.
+
+
         self.cancel_secondary_work()
         if not self._secondary_auto_allowed():
             return
@@ -675,10 +657,11 @@ class MultiViewCoordinator(QObject):
         if int(self._secondary_generation) != int(self.scene_generation):
             self._secondary_queue = []
             return
-        # Never context-swap the single renderer while an active render reports
-        # itself in progress.  This is mostly defensive on the Qt main thread, but
-        # also protects against nested event loops opened by QGIS/Qt widgets.
-        if bool(getattr(self.owner, '_rendering_now', False)):
+
+
+        if (bool(getattr(self.owner, '_rendering_now', False))
+                or getattr(self.owner, '_qcv_render_owner', None) is not None
+                or bool(getattr(self.owner, '_qcv_batch_in_progress', False))):
             self._queue_timer.start(80)
             return
         viewer = self._secondary_queue.pop(0)
@@ -693,12 +676,13 @@ class MultiViewCoordinator(QObject):
         if viewer not in self.viewers or viewer is self.active_viewer:
             return False
         owner = self.owner
+        if getattr(owner, '_qcv_render_owner', None) is not None or getattr(owner, '_qcv_batch_in_progress', False):
+            return False
         active = self.active_viewer
         if active is None:
             return False
 
-        # Preserve the cockpit and active PDV. The renderer remains single-owner;
-        # contexts are swapped sequentially, never concurrently.
+
         self.capture_viewer_state(active)
         active_fid = getattr(active, '_pdv_fid', None)
         active_state = dict(getattr(active, '_camera_state', {}) or {})
@@ -747,6 +731,8 @@ class MultiViewCoordinator(QObject):
             owner._multiview_background_render = prev_background
             owner._multiview_internal_render = False
             self._internal = False
+            if not prev_background:
+                owner._update_ui_summary()
         return True
 
     def on_frame_rendered(self, viewer=None):

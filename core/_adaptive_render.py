@@ -4,13 +4,13 @@ from qgis.PyQt.QtCore import QTimer, QElapsedTimer, pyqtSignal, QObject
 class AdaptiveRenderScheduler(QObject):
 
 
-    render_requested = pyqtSignal(str)  
+    render_requested = pyqtSignal(str)
 
 
-    FAST_RENDER = 100      
-    NORMAL_RENDER = 300    
-    SLOW_RENDER = 1000     
-    VERY_SLOW_RENDER = 3000  
+    FAST_RENDER = 100
+    NORMAL_RENDER = 300
+    SLOW_RENDER = 1000
+    VERY_SLOW_RENDER = 3000
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -22,13 +22,13 @@ class AdaptiveRenderScheduler(QObject):
         self.quality_restore_timer.timeout.connect(self._restore_quality)
         self.render_timer = QElapsedTimer()
         self.last_render_time = 0
-        self.current_quality = 'normal'  
-        self.pending_quality = 'high'    
+        self.current_quality = 'normal'
+        self.pending_quality = 'high'
         self.render_times = []
         self.max_history = 5
-        self.base_debounce_ms = 50      
-        self.adaptive_debounce = True   
-        self.auto_quality = True        
+        self.base_debounce_ms = 50
+        self.adaptive_debounce = True
+        self.auto_quality = True
 
     def schedule_render(self, quality: str = None):
 

@@ -30,16 +30,8 @@ def _bool_export_metadata_enabled(self):
         return False
 
 
-def _plugin_root_dir(self):
-    try:
-        return os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-    except Exception:
-        return os.getcwd()
-
-
 def _get_embedded_piexif(self):
 
-    # Import vendored source without changing sys.path for the whole QGIS process.
     try:
         from ..vendor import piexif
         return piexif, None
@@ -154,10 +146,10 @@ def _coerce_exif_datetime(value):
     if not s:
         return None
     s = s.replace('T', ' ')
-    for src, dst in ((r'^(\d{4})-(\d{2})-(\d{2})[ ](\d{2}):(\d{2}):(\d{2})', r':: ::'),
-                     (r'^(\d{4})/(\d{2})/(\d{2})[ ](\d{2}):(\d{2}):(\d{2})', r':: ::'),
-                     (r'^(\d{4})-(\d{2})-(\d{2})$', r':: 00:00:00'),
-                     (r'^(\d{4})/(\d{2})/(\d{2})$', r':: 00:00:00')):
+    for src, dst in ((r'^(\d{4})-(\d{2})-(\d{2})[ ](\d{2}):(\d{2}):(\d{2})', r'\1:\2:\3 \4:\5:\6'),
+                     (r'^(\d{4})/(\d{2})/(\d{2})[ ](\d{2}):(\d{2}):(\d{2})', r'\1:\2:\3 \4:\5:\6'),
+                     (r'^(\d{4})-(\d{2})-(\d{2})$', r'\1:\2:\3 00:00:00'),
+                     (r'^(\d{4})/(\d{2})/(\d{2})$', r'\1:\2:\3 00:00:00')):
         m = re.match(src, s)
         if m:
             return re.sub(src, dst, s)
@@ -201,10 +193,10 @@ def _export_metadata_payload(self, out_path, layer, feat):
     except Exception:
         obs_h = 1.7
     absolute_mode = bool(int(state.get('qcv_altabs', 0) or 0))
-    altitude = obs_h if absolute_mode else (float(z_ground) if z_ground is not None else 0.0) + obs_h
+    altitude = obs_h if absolute_mode else ((float(z_ground) if z_ground is not None else 0.0) + obs_h)
     from ._vertical_reference import configured_vertical_crs
-    crs_alt, _ = configured_vertical_crs(QgsProject.instance()) if absolute_mode else (None, '')
-    altitude_authid = str(crs_alt.authid() or '') if crs_alt is not None else ''
+    alt_crs, _ = configured_vertical_crs(QgsProject.instance()) if absolute_mode else (None, '')
+    altitude_authid = str(alt_crs.authid() or '') if alt_crs is not None else ''
     yaw = float(state.get('qcv_yaw', getattr(self, 'd_yaw', None).value() if getattr(self, 'd_yaw', None) else 0.0) or 0.0) % 360.0
     pitch = float(state.get('qcv_pitch', getattr(self, 'd_pitch', None).value() if getattr(self, 'd_pitch', None) else 0.0) or 0.0)
     roll = float(state.get('qcv_roll', getattr(self, 'd_roll', None).value() if getattr(self, 'd_roll', None) else 0.0) or 0.0)
@@ -218,8 +210,9 @@ def _export_metadata_payload(self, out_path, layer, feat):
             iw = img.width() or iw
             ih = img.height() or ih
     title = _export_title_for_feature(self, layer, feat, out_path)
-    desc = f"{title} - Azimuth {_fmt_num(yaw,1)} deg - HFOV {_fmt_num(hfov,1,True)} deg - {'Absolute camera Z' if absolute_mode else 'Observer height'} {obs_h:.2f} m"
-    desc_rich = f"{title} – Azimuth {_fmt_num(yaw,1)}° – HFOV {_fmt_num(hfov,1,True)}° – {'Absolute camera Z' if absolute_mode else 'Observer height'} {obs_h:.2f} m"
+    _alt_label = "Camera absolute Z" if absolute_mode else "Camera above-ground height"
+    desc = f"{title} - Azimuth {_fmt_num(yaw,1)} deg - HFOV {_fmt_num(hfov,1,True)} deg - {_alt_label}: {obs_h:.2f} m"
+    desc_rich = f"{title} – Azimuth {_fmt_num(yaw,1)}° – HFOV {_fmt_num(hfov,1,True)}° – {_alt_label}: {obs_h:.2f} m"
     comments = [
         'QCALVIEW',
         f'title={title}',
@@ -246,13 +239,13 @@ def _export_metadata_payload(self, out_path, layer, feat):
             break
     settings = getattr(self, '_settings', None)
     try:
-        author = str(settings.value('QCALVIEW/meta_author', 'Fabrice Kerzerho — ArcTan°')) if settings else 'Fabrice Kerzerho — ArcTan°'
-        copyright_txt = str(settings.value('QCALVIEW/meta_copyright', '© 2026 Fabrice Kerzerho — ArcTan°')) if settings else '© 2026 Fabrice Kerzerho — ArcTan°'
+        author = str(settings.value('QCALVIEW/meta_author', 'ArcTan°')) if settings else 'ArcTan°'
+        copyright_txt = str(settings.value('QCALVIEW/meta_copyright', '© 2026 ArcTan°')) if settings else '© 2026 ArcTan°'
         if settings:
             settings.setValue('QCALVIEW/meta_author', author)
             settings.setValue('QCALVIEW/meta_copyright', copyright_txt)
     except Exception:
-        author = 'Fabrice Kerzerho — ArcTan°'; copyright_txt = '© 2026 Fabrice Kerzerho — ArcTan°'
+        author = 'ArcTan°'; copyright_txt = '© 2026 ArcTan°'
     proj = str(state.get('qcv_proj', '') or '').upper()
     return {
         'lon': round(float(lon), 6), 'lat': round(float(lat), 6), 'altitude': altitude,
@@ -260,8 +253,9 @@ def _export_metadata_payload(self, out_path, layer, feat):
         'iw': iw, 'ih': ih, 'title': title, 'description': desc, 'description_rich': desc_rich, 'comment': '\n'.join(comments),
         'datetime': dt_str, 'author': author, 'copyright': copyright_txt,
         'projection': proj, 'observer_height': obs_h if not absolute_mode else None,
+        'altitude_crs': altitude_authid,
+        'absolute_camera_z': obs_h if absolute_mode else None,
         'altitude_mode': 'absolute' if absolute_mode else 'relative',
-        'altitude_crs': altitude_authid, 'absolute_camera_z': obs_h if absolute_mode else None,
         'export_datetime_iso': QtCore.QDateTime.currentDateTime().toString(QC.Qt_DateFormat_ISODate),
         'qcv_id': _camera_feature_value(layer, feat, 'qcv_id', '') or '',
         'idptv': _camera_feature_value(layer, feat, 'IDPTV', '') or '',
@@ -280,7 +274,6 @@ def _deg_to_dms_rationals(value):
         TiffImagePlugin.IFDRational(mins, 1),
         TiffImagePlugin.IFDRational(int(round(secs * 10000)), 10000),
     )
-
 
 
 def _ascii_safe_text(value, keep_newlines=False):
@@ -324,7 +317,7 @@ def _insert_xmp_packet_jpeg(out_path, xmp_xml):
         if j >= n:
             break
         marker = data[j]
-        if marker == 0xDA:  
+        if marker == 0xDA:
             if not inserted:
                 out.extend(app1)
                 inserted = True
@@ -402,6 +395,7 @@ def _build_xmp_packet(self, payload):
       GPano:PoseHeadingDegrees="{_xml_text(_fmt_num(payload.get('yaw', 0),1))}"
       GPano:InitialViewHeadingDegrees="{_xml_text(_fmt_num(payload.get('yaw', 0),1))}"
       GPano:InitialHorizontalFOVDegrees="{_xml_text(_fmt_num(payload.get('hfov', 0),1))}" />'''
+
     gps_altitude_xmp = (f"<exif:GPSAltitude>{float(payload['altitude']):.2f}</exif:GPSAltitude>"
                         if payload.get('altitude_mode') != 'absolute' else '')
     return f'''<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>
@@ -547,8 +541,6 @@ def _safe_export_stem(text, fallback='PDV'):
     return stem or fallback
 
 
-
-
 def _default_export_dir(self):
     try:
         d = str(getattr(self, '_settings', QtCore.QSettings('ArcTan', 'QCALVIEW')).value('QCALVIEW/export/default_output_dir', '') or '').strip()
@@ -613,17 +605,21 @@ def _invalidate_render_caches(self):
 
 
 def _render_current_export_image(self, mode='composite', schematic_transparent=None):
+    if getattr(self, '_qcv_render_owner', None) is not None:
+        qcv_log('Export postponed: QCALVIEW renderer is already active.', 'RENDER', 'WARNING')
+        return None
     validator = getattr(self, '_validate_terrain_layer', None)
     if callable(validator) and not validator(notify=False, purpose='export'):
         return None
     w = max(1, int(self.spin_w.value()))
     h = max(1, int(self.spin_h.value()))
-    _invalidate_render_caches(self)
     prev_quality = getattr(self, '_current_render_quality', 'high')
     prev_viewer_full = bool(getattr(self, '_viewer_full_res', False))
     prev_lowlat = bool(getattr(self, 'cb_lowlat', None) and self.cb_lowlat.isChecked())
     prev_export_flag = bool(getattr(self, '_qcv_export_in_progress', False))
+    self._qcv_render_owner = 'export'
     try:
+        _invalidate_render_caches(self)
         self._qcv_export_in_progress = True
         self._current_render_quality = 'high'
         self._viewer_full_res = False
@@ -660,13 +656,15 @@ def _render_current_export_image(self, mode='composite', schematic_transparent=N
             return None
         composed = QImage(base)
         qp = QPainter(composed)
-        qp.drawImage(0, 0, overlay)
-        if hasattr(self, '_draw_monoplot_overlay'):
-            try:
-                self._draw_monoplot_overlay(qp, w, h, apply_display_shift=True)
-            except Exception as _qcv_exc:
-                _qcv_suppress(_qcv_exc, "core/_export_ops.py:export_monoplot_overlay")
-        qp.end()
+        try:
+            qp.drawImage(0, 0, overlay)
+            if hasattr(self, '_draw_monoplot_overlay'):
+                try:
+                    self._draw_monoplot_overlay(qp, w, h, apply_display_shift=True)
+                except Exception as exc:
+                    _qcv_suppress(exc, "core/_export_ops.py:export_monoplot_overlay")
+        finally:
+            qp.end()
         return composed
     finally:
         if getattr(self, 'cb_lowlat', None) is not None:
@@ -676,6 +674,18 @@ def _render_current_export_image(self, mode='composite', schematic_transparent=N
         self._viewer_full_res = prev_viewer_full
         self._current_render_quality = prev_quality
         self._qcv_export_in_progress = prev_export_flag
+        self._qcv_render_owner = None
+        if (bool(getattr(self, '_render_resume_requested', False))
+                and not bool(getattr(self, '_processing_runtime', False))
+                and not int(getattr(self, '_render_suspend_count', 0) or 0)):
+            self._render_resume_requested = False
+            try:
+                self._render_request_generation = int(getattr(self, '_render_request_generation', 0)) + 1
+                self._render_scheduled_generation = self._render_request_generation
+                self.debounce.stop()
+                self.debounce.start(100)
+            except Exception as exc:
+                _qcv_suppress(exc, 'core/_export_ops.py:resume_preview_after_export')
 
 
 def _batch_render_feature_to_file(self, out_dir, mode, stem, layer=None, feat=None):
@@ -822,8 +832,6 @@ def export_camera_variables_csv(self):
     QMessageBox.information(self, tr('QCALVIEW'), tr(f'CSV exported:\n{path}'))
 
 
-
-
 def export_current_composite(self):
     validator = getattr(self, '_validate_terrain_layer', None)
     if callable(validator) and not validator(notify=True, purpose='export'):
@@ -831,6 +839,10 @@ def export_current_composite(self):
 
     layer = _camera_layer(self)
     feat = _camera_current_feature(self)
+    if feat is not None and (getattr(self, '_camera_last_loaded_fid', None) != feat.id()
+                             or getattr(self, '_camera_last_loaded_layer_id', None) != layer.id()):
+        QMessageBox.warning(self, tr('QCALVIEW'), tr('Load the selected viewpoint before exporting.'))
+        return
     is_schematic = (getattr(self, 'image', None) is None or self.image.isNull())
     if layer is not None and feat is not None:
         stem = _feature_export_name(self, layer, feat, existing=set())
@@ -840,14 +852,17 @@ def export_current_composite(self):
     default_ext = '.png' if is_schematic else '.jpg'
     default_path = os.path.join(default_dir, stem + default_ext) if default_dir else stem + default_ext
     filters = 'PNG (*.png);;JPEG (*.jpg *.jpeg)'
-    path, selected = QFileDialog.getSaveFileName(self, tr('Export composite view'), default_path, tr(filters))
+    title = tr('Export composite view')
+    if feat is not None:
+        image_name = os.path.basename(getattr(self, 'photo_path', '') or '') or tr('Schematic view')
+        title = f"{title} — {stem} · {image_name} · {tr('Current settings')}"
+    path, selected = QFileDialog.getSaveFileName(self, title, default_path, tr(filters))
     if not path:
         return
     low = path.lower()
     if not low.endswith(('.png', '.jpg', '.jpeg')):
         path += '.png' if ('PNG' in str(selected) or is_schematic) else '.jpg'
         low = path.lower()
-
 
 
     use_alpha = bool(is_schematic and low.endswith('.png') and
@@ -987,7 +1002,6 @@ def _fit_export_table_height(self):
         header_h = max(24, int(table.horizontalHeader().height()))
         row_h = max(22, int(table.verticalHeader().defaultSectionSize()))
         content_h = header_h + max(1, rows) * row_h + 2 * int(table.frameWidth()) + 6
-
 
 
         sa = getattr(self, 'tab_export', None)
@@ -1256,6 +1270,17 @@ def _run_batch_export(self, mode='composite'):
         selected_modes = [mode]
     original_fid = getattr(self, '_camera_current_fid', None)
     saved_drafts = dict(getattr(self, '_camera_drafts', {}) or {})
+    old_batch = bool(getattr(self, '_qcv_batch_in_progress', False))
+    self._qcv_batch_in_progress = True
+    old_suspend = int(getattr(self, '_render_suspend_count', 0) or 0)
+    self._render_suspend_count = old_suspend + 1
+    try:
+        self.debounce.stop()
+        mv = getattr(self, '_multiview', None)
+        if mv is not None:
+            mv.cancel_secondary_work()
+    except Exception as exc:
+        _qcv_suppress(exc, 'core/_export_ops.py:batch_begin')
     try:
 
         names_seen = set()
@@ -1271,6 +1296,7 @@ def _run_batch_export(self, mode='composite'):
         for idx, fid in enumerate(fids, start=1):
             prog.setValue(idx - 1)
             prog.setLabelText(tr(f'Exporting viewpoint {idx}/{len(fids)}…'))
+
             QtWidgets.QApplication.processEvents()
             if prog.wasCanceled():
                 break
@@ -1302,7 +1328,19 @@ def _run_batch_export(self, mode='composite'):
             self._camera_drafts = saved_drafts
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_export_ops.py:1281")
-        _batch_restore_current_feature(self, original_fid)
+        try:
+            _batch_restore_current_feature(self, original_fid)
+        finally:
+            self._render_suspend_count = old_suspend
+            self._qcv_batch_in_progress = old_batch
+        if not old_suspend and bool(getattr(self, '_render_resume_requested', False)):
+            self._render_resume_requested = False
+            try:
+                self._render_request_generation = int(getattr(self, '_render_request_generation', 0)) + 1
+                self._render_scheduled_generation = self._render_request_generation
+                self.debounce.start(100)
+            except Exception as exc:
+                _qcv_suppress(exc, 'core/_export_ops.py:batch_resume')
     if mode == 'selected' and bool(getattr(self, 'cb_batch_csv', None) and self.cb_batch_csv.isChecked()):
         try:
             header, rows = _collect_camera_export_rows(self)

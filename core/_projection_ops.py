@@ -22,15 +22,14 @@ from ..projector import hfov_from_focal_sensor, vfov_from_hfov_ratio
 
 
 def _toggle_hfov_enable(self, checked):
-    self.d_hfov.setEnabled(not checked)
-    if checked and self.image is not None:
+    proj = str(self.cmb_proj.currentText()).strip().upper()
+    automatic = checked and proj in ('PINHOLE', 'RECTILINEAR')
+    full_equirect = proj in ('EQUIRECT', 'EQUIRECTANGULAR') and self.cb_360.isChecked()
+    self.d_hfov.setEnabled(not (automatic or full_equirect))
+    if automatic and self.image is not None:
         HFOV = hfov_from_focal_sensor(self.d_focal.value(), self.d_sensorw.value())
         self.d_hfov.blockSignals(True); self.d_hfov.setValue(HFOV); self.d_hfov.blockSignals(False)
-        try:
-            proj_txt = str(getattr(self, 'cmb_proj', None).currentText()).strip().upper() if getattr(self, 'cmb_proj', None) else ''
-        except Exception:
-            proj_txt = ''
-        vfov = 40.0 if proj_txt == 'CYLINDRICAL' else vfov_from_hfov_ratio(HFOV, self.spin_w.value(), self.spin_h.value())
+        vfov = vfov_from_hfov_ratio(HFOV, self.spin_w.value(), self.spin_h.value())
         self.d_vfov.blockSignals(True); self.d_vfov.setValue(vfov); self.d_vfov.blockSignals(False)
         self.render_preview()
 

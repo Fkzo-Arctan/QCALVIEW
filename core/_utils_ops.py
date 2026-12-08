@@ -5,13 +5,15 @@ from qgis.PyQt import uic
 from ._log import qcv_log
 from ._image_io import load_working_image, read_qimage_region, read_scaled_for_owner, PhotoReadError
 import os, json, math, re
+from functools import lru_cache
+from html import escape
 import numpy as np
 from qgis.PyQt.QtCore import Qt, QSize, QPoint, QTimer, QElapsedTimer, QRect, QRectF, pyqtSignal, QEvent, QSettings
 from qgis.PyQt.QtGui import QImage, QPainter, QPen, QColor, QPixmap, QFont, QKeySequence, QTransform, QBrush
 from qgis.PyQt.QtWidgets import (
     QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QListWidget,
-    QListWidgetItem, QColorDialog, QGroupBox, QFormLayout, QLineEdit, QScrollArea, 
+    QListWidgetItem, QColorDialog, QGroupBox, QFormLayout, QLineEdit, QScrollArea,
     QDialog, QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsItem, QGraphicsItemGroup, QGraphicsRectItem, QGraphicsSimpleTextItem, QSizePolicy,
     QSlider, QDialogButtonBox, QFrame, QMessageBox,
     QTableWidgetItem
@@ -20,11 +22,12 @@ from qgis.core import (
     QgsProject, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
     QgsWkbTypes, QgsPointXY, QgsFeature, QgsGeometry, QgsMapLayerProxyModel,
     QgsRasterLayer, QgsVectorLayer, QgsRenderContext, QgsMapThemeCollection,
-    QgsCategorizedSymbolRenderer, QgsGraduatedSymbolRenderer,
+    QgsCategorizedSymbolRenderer, QgsGraduatedSymbolRenderer, QgsLineSymbol,
     QgsExpression, QgsExpressionContext, QgsExpressionContextUtils
 )
 from qgis.gui import QgsMapLayerComboBox, QgsRubberBand, QgsVertexMarker, QgsMapTool
 from ._layerstyle import LayerStyle
+from ._height_fields import height_field_issue, configured_height_field
 from ._dialogs_ops import QInputDialogWithDefault
 from ._schematic_symbols import get_symbol_library
 from ._schematic_ui import (
@@ -36,7 +39,11 @@ from ._qgis_style_export import apply_qcalview_style_to_qgis
 from ._camera_layer_ops import (
     _overlay_store_global_style, _overlay_set_layer_global, _overlay_is_layer_global,
     _overlay_remove_layer_globally, _overlay_autosave_current_visual_state,
-    _overlay_read_global_layer_ids, _overlay_apply_global_style,
+    _overlay_read_global_layer_ids, _overlay_read_forced_global_layer_ids,
+    _overlay_read_global_styles, _overlay_apply_global_style,
+    _overlay_store_theme_avr_style, _overlay_store_theme_avr_styles,
+    _overlay_apply_theme_avr_style, _overlay_active_theme_name,
+    _camera_theme_controlled_layer_ids, _camera_theme_style_names,
 )
 from ..projector import hfov_from_focal_sensor, vfov_from_hfov_ratio
 
@@ -53,13 +60,9 @@ def _opacity_factor(value, default=1.0):
         return float(default)
 
 def _qgis_style_opacity(layer, renderer=None, symbol=None, fallback=1.0):
-    """Return the effective opacity defined by QGIS, without reusing QCALVIEW state.
 
-    ``fallback`` is only used when none of the QGIS objects exposes an opacity.
-    Older builds multiplied the previous QCALVIEW opacity by the QGIS opacity on
-    every sync, so repeatedly reading a 40 % QGIS opacity could yield 16 %, then
-    6.4 %, etc.
-    """
+
+
     factors = []
     for obj in (layer, renderer, symbol):
         if obj is None:
@@ -98,6 +101,20 @@ def _parse_xmp_absolute_altitude(path) -> float | None:
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:85")
     return None
 
+def _photo_covers_full_sphere(meta):
+    """Check explicitly declared GPano coverage for an equirectangular photo."""
+    try:
+        full_width = int(meta.get('FullPanoWidthPixels') or 0)
+        full_height = int(meta.get('FullPanoHeightPixels') or 0)
+        width = int(meta.get('CroppedAreaImageWidthPixels') or meta.get('ImageWidth') or 0)
+        height = int(meta.get('CroppedAreaImageHeightPixels') or meta.get('ImageHeight') or 0)
+        left = int(meta.get('CroppedAreaLeftPixels') or 0)
+        top = int(meta.get('CroppedAreaTopPixels') or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return full_width > 0 and full_height > 0 and (width, height) == (full_width, full_height) and left == top == 0
+
+
 def _parse_xmp_gpano_projection(jpeg_path: str) -> dict:
 
     out = {}
@@ -111,17 +128,22 @@ def _parse_xmp_gpano_projection(jpeg_path: str) -> dict:
             "CroppedAreaLeftPixels", "CroppedAreaTopPixels",
         ]
         for k in keys:
-            m = re.search(rf"GPano:{k}\s*>\s*([^<]+)\s*<", text, flags=re.I)
-            if m:
-                val = m.group(1).strip()
-
-                if k.endswith("Pixels"):
-                    try: out[k] = int(float(val))
-                    except BaseException: out[k] = val
-                elif k == "UsePanoramaViewer":
-                    out[k] = val.lower() in ("true", "1", "yes")
-                else:
+            m = re.search(rf"GPano:{k}\s*>\s*(?P<value>[^<]+)\s*<", text, flags=re.I)
+            if not m:
+                m = re.search(rf"""GPano:{k}\s*=\s*(?P<quote>['"])(?P<value>.*?)(?P=quote)""",
+                              text, flags=re.I)
+            if not m:
+                continue
+            val = m.group('value').strip()
+            if k.endswith("Pixels"):
+                try:
+                    out[k] = int(float(val))
+                except (TypeError, ValueError, OverflowError):
                     out[k] = val
+            elif k == "UsePanoramaViewer":
+                out[k] = val.lower() in ("true", "1", "yes")
+            else:
+                out[k] = val
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:114")
     return out
@@ -253,7 +275,7 @@ def read_exif(path):
             gps_named = { (GPSTAGS.get(k, k)): v for k, v in gps.items() }
 
             alt = gps_named.get('GPSAltitude')
-            alt_ref = gps_named.get('GPSAltitudeRef')  
+            alt_ref = gps_named.get('GPSAltitudeRef')
             alt_m = _rat_to_float(alt, None)
             if isinstance(alt_m, (int, float)):
                 if alt_ref in (1, b'\\x01'):
@@ -280,7 +302,7 @@ def read_exif(path):
 
             proj = gp.get("ProjectionType")
             if proj:
-                out["Projection"] = proj.lower()  
+                out["Projection"] = proj.lower()
 
             for k in ("UsePanoramaViewer",
                       "FullPanoWidthPixels", "FullPanoHeightPixels",
@@ -360,7 +382,10 @@ class FmvViewerWindow(QWidget):
     def _on_live_toggled(self, checked):
         owner = getattr(self, '_owner', None)
         if owner is not None:
-            owner._camera_live_enabled = bool(checked)
+            try:
+                owner._camera_set_live_enabled(bool(checked))
+            except Exception:
+                owner._camera_live_enabled = bool(checked)
 
     def _refresh_from_owner(self):
         owner = getattr(self, '_owner', None)
@@ -382,6 +407,21 @@ class FmvViewerWindow(QWidget):
 
 def _deg(self, spin):
     spin.setRange(-359.0, 359.0); spin.setSingleStep(0.1); spin.setDecimals(2)
+
+def _request_live_preview(self, *_args):
+
+
+
+    if bool(getattr(self, '_processing_runtime', False)):
+        return False
+    if not bool(getattr(self, '_camera_live_enabled', False)):
+        return False
+    try:
+        self.render_preview()
+        return True
+    except Exception as _qcv_exc:
+        _qcv_suppress(_qcv_exc, 'core/_utils_ops.py:live-preview')
+        return False
 
 def _begin_render_field_edit(self, widget=None):
 
@@ -431,7 +471,6 @@ def _end_render_field_edit(self, widget=None):
         if pending and not getattr(self, '_ui_initializing', False):
 
 
-
             try:
                 if hasattr(self, '_camera_schedule_autosave'):
                     self._camera_schedule_autosave()
@@ -451,12 +490,12 @@ def _end_render_field_edit(self, widget=None):
                 pano = False
             self._render_delay_override_ms = 380 if (expensive and pano) else 90
             try:
-                self.render_preview()
+                self._request_live_preview()
             finally:
                 self._render_delay_override_ms = None
     except Exception:
         try:
-            self.render_preview()
+            self._request_live_preview()
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:490")
 
@@ -467,7 +506,7 @@ def _connect_change_to_schedule(self, widget):
 
     if isinstance(widget, (QSpinBox, QDoubleSpinBox)):
         try:
-            widget.valueChanged.connect(self.render_preview)
+            widget.valueChanged.connect(self._request_live_preview)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:504")
         try:
@@ -496,7 +535,7 @@ def _connect_change_to_schedule(self, widget):
     for sig in ('currentIndexChanged', 'toggled', 'valueChanged', 'textChanged'):
         if hasattr(widget, sig):
             try:
-                getattr(widget, sig).connect(self.render_preview)
+                getattr(widget, sig).connect(self._request_live_preview)
                 return
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_utils_ops.py:536")
@@ -511,13 +550,13 @@ def _on_camera_layer_changed(self, layer):
     if isinstance(layer, QgsVectorLayer):
 
         try:
-            layer.featureAdded.connect(lambda *a, **k: self.render_preview()); self._cam_connections.append((layer.featureAdded, self.render_preview))
+            layer.featureAdded.connect(lambda *a, **k: self._request_live_preview()); self._cam_connections.append((layer.featureAdded, self._request_live_preview))
         except BaseException as _qcv_exc: _qcv_suppress(_qcv_exc, "core/_utils_ops.py:551")
         try:
-            layer.featureAdded.connect(lambda *a, **k: self.render_preview()); self._cam_connections.append((layer.featureAdded, self.render_preview))
+            layer.featureAdded.connect(lambda *a, **k: self._request_live_preview()); self._cam_connections.append((layer.featureAdded, self._request_live_preview))
         except BaseException as _qcv_exc: _qcv_suppress(_qcv_exc, "core/_utils_ops.py:554")
         try:
-            layer.featuresDeleted.connect(lambda *a, **k: self.render_preview()); self._cam_connections.append((layer.featuresDeleted, self.render_preview))
+            layer.featuresDeleted.connect(lambda *a, **k: self._request_live_preview()); self._cam_connections.append((layer.featuresDeleted, self._request_live_preview))
         except BaseException as _qcv_exc: _qcv_suppress(_qcv_exc, "core/_utils_ops.py:557")
 
 def load_photo(self):
@@ -605,22 +644,7 @@ def load_photo(self):
     try:
         mode_upper = str(mode).strip().upper()
         is_equirect = mode_upper in ('EQUIRECT', 'EQUIRECTANGULAR')
-        auto_full_equirect = False
-        if is_equirect:
-            iw = int(ex.get('ImageWidth') or 0)
-            ih = int(ex.get('ImageHeight') or 0)
-            fw = int(ex.get('FullPanoWidthPixels') or 0)
-            fh = int(ex.get('FullPanoHeightPixels') or 0)
-            cw = int(ex.get('CroppedAreaImageWidthPixels') or iw or 0)
-            ch = int(ex.get('CroppedAreaImageHeightPixels') or ih or 0)
-            left = int(ex.get('CroppedAreaLeftPixels') or 0)
-            top = int(ex.get('CroppedAreaTopPixels') or 0)
-            gpano_full = bool(
-                fw > 0 and fh > 0
-                and cw == fw and ch == fh
-                and left == 0 and top == 0
-            )
-            auto_full_equirect = bool(gpano_full)
+        auto_full_equirect = is_equirect and _photo_covers_full_sphere(ex)
 
         self.cb_360.blockSignals(True)
         self.cb_360.setEnabled(is_equirect)
@@ -741,7 +765,7 @@ def load_photo(self):
                 pitch_deg=float(self.d_pitch.value())
             )
             layer.triggerRepaint()
-            self.iface.mapCanvas().refresh()    
+            self.iface.mapCanvas().refresh()
 
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:795")
@@ -828,9 +852,8 @@ class _ImageViewer(QDialog):
         self._overlay_pix.setZValue(10)
         self._overlay_pix.setVisible(False)
         self._scene.addItem(tr(self._overlay_pix))
-        # Multi-View must not reuse the coordinator's shared overlay_image when
-        # another terminal becomes active.  Keep the last rendered overlay owned
-        # by this viewer so context switches can restore it without a redraw.
+
+
         self._overlay_snapshot = None
         btn_plus = QPushButton(tr("Zoom +"))
         btn_moins = QPushButton(tr("Zoom −"))
@@ -843,8 +866,8 @@ class _ImageViewer(QDialog):
         btn_new_view = QPushButton(tr('New view'))
         btn_quad = QPushButton(tr('Quad view'))
         btn_close_view = QPushButton(tr('Close view'))
-        # Quad View uses a deliberately reduced command strip.  These compact
-        # controls call the exact same actions as the full window controls.
+
+
         btn_save_compact = QPushButton(tr('Save'))
         btn_save_compact.setToolTip(tr('Save viewpoint state'))
         btn_close_compact = QPushButton('×')
@@ -856,7 +879,7 @@ class _ImageViewer(QDialog):
             _qcv_suppress(_qcv_exc, 'core/_utils_ops.py:viewer-compact-id-style')
         chk_live = QCheckBox(tr("Live"))
         chk_live.setChecked(bool(getattr(owner, '_camera_live_enabled', False)) if owner is not None else False)
-        chk_live.setToolTip(tr('Automatically refreshes the viewer after a viewpoint or projected layer changes (after release/stabilisation).'))
+        chk_live.setToolTip(tr('Automatically refreshes the overlay after scene, camera, theme or projected-layer edits. When disabled, use Refresh; changing viewpoint still loads the selected viewpoint immediately.'))
         btn_prev_pdv = QPushButton(tr("◀"))
         btn_next_pdv = QPushButton(tr("▶"))
         cmb_pdv = QComboBox()
@@ -1065,13 +1088,14 @@ class _ImageViewer(QDialog):
             coord = getattr(owner, '_multiview', None)
             if coord is not None:
                 coord.assign_pdv(self, int(fid))
-            else:
-                owner._camera_select_combo_feature_by_fid(int(fid), autoload=True)
+            elif owner._camera_select_combo_feature_by_fid(int(fid), autoload=True):
+                self._pdv_fid = getattr(owner, '_camera_last_loaded_fid', None)
             self.sync_pdv_controls()
             self.update_info()
         except Exception as exc:
             try:
-                owner.iface.messageBar().pushWarning(tr('QCALVIEW'), tr(f'Unable to change viewpoint: {exc}'))
+                message = tr('Unable to change viewpoint: %1').replace('%1', str(exc))
+                owner.iface.messageBar().pushWarning(tr('QCALVIEW'), message)
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_utils_ops.py:viewer-pdv-change")
 
@@ -1091,7 +1115,8 @@ class _ImageViewer(QDialog):
             self.update_info()
         except Exception as exc:
             try:
-                owner.iface.messageBar().pushWarning(tr('QCALVIEW'), tr(f'Unable to navigate viewpoints: {exc}'))
+                message = tr('Unable to navigate viewpoints: %1').replace('%1', str(exc))
+                owner.iface.messageBar().pushWarning(tr('QCALVIEW'), message)
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_utils_ops.py:viewer-navigate")
 
@@ -1102,11 +1127,25 @@ class _ImageViewer(QDialog):
         try:
             coord = getattr(owner, '_multiview', None)
             if coord is not None:
-                coord.save_viewer_state(self)
+                saved = bool(coord.save_viewer_state(self))
             else:
-                owner._camera_save_current_feature()
+                saved = bool(owner._camera_save_current_feature())
+
+
+            try:
+                mb = owner.iface.messageBar()
+                if saved:
+                    mb.pushSuccess(tr('QCALVIEW'), tr('Viewpoint state recorded in the QGIS project. Save the project file (Ctrl+S) to keep it on disk.'))
+                else:
+                    mb.pushWarning(tr('QCALVIEW'), tr('Viewpoint was not fully saved. Check the PDV status and QCALVIEW log; commit existing QGIS layer edits if necessary.'))
+            except Exception:
+                pass
         except Exception as exc:
             _qcv_suppress(exc, 'core/_utils_ops.py:save-viewpoint-state')
+            try:
+                owner.iface.messageBar().pushWarning(tr('QCALVIEW'), tr(f'Viewpoint save failed: {exc}'))
+            except Exception:
+                pass
 
     def _new_view(self):
         owner = getattr(self, '_owner', None)
@@ -1131,7 +1170,7 @@ class _ImageViewer(QDialog):
             _qcv_suppress(exc, 'core/_utils_ops.py:viewer-active-style')
 
     def _apply_presentation_mode(self):
-        """Switch between the full standalone viewer UI and compact Quad UI."""
+
         embedded = bool(getattr(self, '_embedded', False))
         try:
             header = getattr(self, '_full_header_widget', None)
@@ -1143,8 +1182,8 @@ class _ImageViewer(QDialog):
                 widget.setVisible(not embedded)
             for widget in tuple(getattr(self, '_quad_keep_controls', ()) or ()):
                 widget.setVisible(True)
-            # Compact duplicates only exist to keep each Quad cell usable without
-            # repeating the heavy two-row standalone viewer header.
+
+
             for name in ('_btn_save_compact', '_btn_close_compact', '_lbl_view_compact'):
                 widget = getattr(self, name, None)
                 if widget is not None:
@@ -1296,7 +1335,8 @@ class _ImageViewer(QDialog):
             hfov = float(state.get('qcv_hfov', owner.d_hfov.value() if is_active else 0.0))
             vfov = float(state.get('qcv_vfov', owner.d_vfov.value() if is_active else 0.0))
             hcam = float(state.get('qcv_alt', owner.d_camheight.value() if is_active else 0.0))
-            altabs = bool(int(state.get('qcv_altabs', owner.cb_alt_absolute.isChecked() if is_active else 0) or 0))
+            absolute = bool(int(state.get('qcv_altabs', owner.cb_alt_absolute.isChecked() if is_active else 0) or 0))
+            hcam_label = tr('Camera absolute Z' if absolute else 'Camera height')
             proj = str(state.get('qcv_proj', owner.cmb_proj.currentText() if is_active else '—'))
             x = y = None
             crs_authid = ''
@@ -1312,19 +1352,19 @@ class _ImageViewer(QDialog):
                 _qcv_suppress(_qcv_exc, 'core/_utils_ops.py:viewer-info-xy')
             xy = 'X : —\nY : —' if x is None or y is None else f"X : {x:,.2f}\nY : {y:,.2f}".replace(',', ' ')
             if crs_authid:
-                xy += f"\nCRS : {crs_authid}"
+                xy += f"\n{tr('CRS')} : {crs_authid}"
             self.setWindowTitle(f"{tr('QCALVIEW — Viewer')} {self._viewer_id} — {pdv}")
-            info_html = tr(f"<b>Information</b><br>"
-                f"{xy.replace(chr(10), '<br>')}<br>"
-                f"{tr('Camera absolute Z') if altabs else tr('Camera height')}: {hcam:.2f} m<br>"
-                f"Azimuth: {yaw:.1f}°<br>"
-                f"Pitch: {pitch:.1f}°<br>"
-                f"Roll: {roll:.1f}°<br>"
+            info_html = (f"<b>{tr('Information')}</b><br>"
+                f"{escape(xy).replace(chr(10), '<br>')}<br>"
+                f"{hcam_label} : {hcam:.2f} m<br>"
+                f"{tr('Azimuth')} : {yaw:.1f}°<br>"
+                f"{tr('Pitch')} : {pitch:.1f}°<br>"
+                f"{tr('Roll')} : {roll:.1f}°<br>"
                 f"HFOV : {hfov:.1f}°<br>"
                 f"VFOV : {vfov:.1f}°<br>"
-                f"Projection: {proj}<br>"
-                f"Image : {photo}<br>"
-                f"Viewpoint: {pdv}")
+                f"{tr('Projection')} : {escape(proj)}<br>"
+                f"{tr('Image')} : {escape(photo)}<br>"
+                f"{tr('Viewpoint')} : {escape(pdv)}")
             self._info_panel.setText(info_html)
             try:
                 self._lbl_view_compact.setToolTip(info_html)
@@ -1391,37 +1431,36 @@ class _ImageViewer(QDialog):
             if W <= 0 or H <= 0:
                 return
 
-            if owner is not None:
-                base = owner._get_base_scaled(W, H)
-            else:
-                base_pm = self._pix.pixmap()
-                if base_pm.isNull():
+            show_overlay = bool(getattr(self, '_chk_overlay', None) and self._chk_overlay.isChecked())
+            if owner is not None and show_overlay:
+
+
+                from ._export_ops import _render_current_export_image
+                composed = _render_current_export_image(owner, mode='composite')
+                if composed is None:
                     return
-                base = base_pm.toImage()
-
-            composed = QImage(base)
-            if bool(getattr(self, "_chk_overlay", None) and self._chk_overlay.isChecked()):
+            else:
                 if owner is not None:
-                    key = owner._overlay_params_key(W, H)
-                    overlay = getattr(owner, "_overlay_cache", {}).get(key)
-                    if overlay is None or overlay.isNull():
-                        overlay = owner._render_overlay(width=W, height=H)
-                        if not hasattr(owner, "_overlay_cache"):
-                            owner._overlay_cache = {}
-                        owner._overlay_cache[key] = overlay
+                    if getattr(owner, '_qcv_render_owner', None) is not None:
+                        qcv_log('Viewer export aborted: renderer is busy.', 'RENDER', 'WARNING')
+                        return
+                    base = owner._get_base_scaled(W, H)
                 else:
-                    pm = self._overlay_pix.pixmap()
-                    overlay = pm.toImage() if not pm.isNull() else None
-
-                if overlay is not None and not overlay.isNull():
-                    qp = QPainter(composed)
-                    qp.drawImage(0, 0, overlay)
-                    if owner is not None and hasattr(owner, '_draw_monoplot_overlay'):
+                    base_pm = self._pix.pixmap()
+                    if base_pm.isNull():
+                        return
+                    base = base_pm.toImage()
+                if base is None or base.isNull():
+                    return
+                composed = QImage(base)
+                if owner is None and show_overlay:
+                    overlay_pm = self._overlay_pix.pixmap()
+                    if not overlay_pm.isNull():
+                        painter = QPainter(composed)
                         try:
-                            owner._draw_monoplot_overlay(qp, W, H, apply_display_shift=True)
-                        except Exception as _qcv_exc:
-                            _qcv_suppress(_qcv_exc, "core/_utils_ops.py:viewer_export_monoplot")
-                    qp.end()
+                            painter.drawImage(0, 0, overlay_pm.toImage())
+                        finally:
+                            painter.end()
 
             ok_saved = self._save_qimage(composed, path)
             if ok_saved and owner is not None:
@@ -1475,8 +1514,8 @@ class _ImageViewer(QDialog):
         if pm.isNull():
             self.clear_overlay(); return
         try:
-            # Store the untransformed overlay for this terminal. QPixmap display
-            # transforms are viewer-specific; the snapshot remains render-space.
+
+
             self._overlay_snapshot = pm.toImage().copy()
         except Exception as _qcv_exc:
             self._overlay_snapshot = None
@@ -1826,10 +1865,8 @@ class _ImageViewer(QDialog):
             owner = getattr(self, '_owner', None)
             coord = getattr(owner, '_multiview', None) if owner is not None else None
             if coord is not None and coord.active_viewer is not self:
-                # A terminal that is already current keeps its own cached overlay
-                # and switches instantly.  If scene_generation moved while this
-                # view was inactive (notably pano+raster in R6), render it once now
-                # that it becomes active instead of forcing a manual Refresh.
+
+
                 stale = int(getattr(self, '_render_generation', -1)) != int(getattr(coord, 'scene_generation', 0))
                 coord.activate_viewer(self, load=True, render=stale)
         if obj is self._view.viewport() and ev.type() == QC.QEvent_Type_Wheel:
@@ -1903,7 +1940,7 @@ class _ImageViewer(QDialog):
         if br.isNull():
             return
         self._view.fitInView(br, QC.Qt_AspectRatioMode_KeepAspectRatio)
-        self._scale = 1.0  
+        self._scale = 1.0
 
 
 def open_viewer(self):
@@ -1948,7 +1985,6 @@ def open_viewer(self):
     self.viewer.show()
     self.viewer.raise_()
     self.viewer.activateWindow()
-
 
 
 def _normalize_qt_pen_style(val):
@@ -2532,8 +2568,11 @@ def _extract_qgis_layer_style(self, layer, feat=None, fallback=None):
             sl = None
         if sl is None:
             continue
+        lname = ((getattr(sl, 'layerType', lambda: '')() or '') + ' ' + sl.__class__.__name__).lower()
         try:
-            if hasattr(sl, 'strokeColor') and callable(getattr(sl, 'strokeColor', None)):
+            if 'simpleline' in lname:
+                color = QColor(sl.color())
+            elif hasattr(sl, 'strokeColor') and callable(getattr(sl, 'strokeColor', None)):
                 sc = sl.strokeColor()
                 if sc is not None:
                     color = QColor(sc)
@@ -2546,7 +2585,7 @@ def _extract_qgis_layer_style(self, layer, feat=None, fallback=None):
         try:
             if hasattr(sl, 'fillColor') and callable(getattr(sl, 'fillColor', None)):
                 fc = sl.fillColor()
-                if fc is not None:
+                if fc is not None and fc.isValid():
                     fill_color = QColor(fc)
                     fill_polygons = True
         except Exception as _qcv_exc:
@@ -2559,7 +2598,11 @@ def _extract_qgis_layer_style(self, layer, feat=None, fallback=None):
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:1884")
         try:
-            if hasattr(sl, 'strokeWidth') and callable(getattr(sl, 'strokeWidth', None)):
+            if 'simpleline' in lname:
+                w = float(sl.width())
+                if math.isfinite(w) and w >= 0:
+                    width = w
+            elif hasattr(sl, 'strokeWidth') and callable(getattr(sl, 'strokeWidth', None)):
                 w = float(sl.strokeWidth())
                 if math.isfinite(w) and w >= 0:
                     width = max(0.0, w)
@@ -2571,14 +2614,18 @@ def _extract_qgis_layer_style(self, layer, feat=None, fallback=None):
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:1895")
         try:
             props = _symbol_layer_props_safe(sl)
-            lname = ((getattr(sl, 'layerType', lambda: '')() or '') + ' ' + sl.__class__.__name__).lower()
             if 'simpleline' in lname or hasattr(sl, 'penStyle'):
                 candidate_style, candidate_dash = _qgis_line_pen_style(sl, props, pen_style)
                 pen_style = candidate_style
                 dash_pattern = list(candidate_dash or [])
+            elif hasattr(sl, 'strokeStyle'):
+                pen_style = _normalize_qt_pen_style(sl.strokeStyle())
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:qgis_line_pen")
 
+    if isinstance(sym, QgsLineSymbol):
+        # QGIS lines supply a stroke, with no independent fill for extrusion walls.
+        fill_color = QColor(color)
     try:
         fill_style = _extract_qgis_fill_style_from_symbol(sym, fill_color, color, width)
     except Exception:
@@ -2590,7 +2637,6 @@ def _extract_qgis_layer_style(self, layer, feat=None, fallback=None):
             fill_polygons = True
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:1912")
-
 
 
     _ = symbol_owner
@@ -2763,7 +2809,7 @@ def sync_all_layer_styles_from_qgis(self):
     return changed
 
 def _ensure_qgis_layer_visible(self, layer):
-    """One-way visibility sync used when QCALVIEW is explicitly allowed to affect QGIS."""
+
     if layer is None:
         return False
     try:
@@ -2799,7 +2845,7 @@ def _ensure_qgis_layer_visible(self, layer):
 
 
 def _apply_theme_to_qgis_canvas(self, theme_name):
-    """Apply a QGIS map theme to the real layer tree/canvas when explicitly enabled."""
+
     name = str(theme_name or '').strip()
     if not name or name.startswith('—'):
         return False
@@ -2839,12 +2885,9 @@ def _qgis_theme_collection():
         return None
 
 def _update_qgis_theme_from_current_state(self, theme_name):
-    """Update an existing QGIS theme using QGIS' own state snapshot API.
 
-    This intentionally avoids editing MapThemeLayerRecord objects directly. The
-    operation is only valid when the selected theme is also applied to the real
-    QGIS canvas, so the current tree/style state is the theme state the user sees.
-    """
+
+
     name = str(theme_name or '').strip()
     if not name or name.startswith('—'):
         return False
@@ -2914,8 +2957,10 @@ def _ordered_theme_vector_layers(theme_name, camera_layer=None):
             visible_ids = set(str(lyr.id()) for lyr in visible_layers if lyr is not None)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2139")
+
+
     try:
-        style_overrides = dict(coll.mapThemeStyleOverrides(theme_name) or {})
+        style_overrides = _camera_theme_style_names(None, theme_name)
     except Exception:
         style_overrides = {}
     try:
@@ -2957,25 +3002,64 @@ def _ordered_theme_vector_layers(theme_name, camera_layer=None):
 
 def _temporarily_extract_style_from_named_qgis_style(self, layer, style_name, fallback, feat=None):
 
+
+
     if not style_name:
         return _extract_qgis_layer_style(self, layer, feat=feat, fallback=fallback)
-    sm = None
-    prev = None
+    if layer is None or not layer.isValid():
+        raise RuntimeError('Cannot inspect the style of a removed QGIS layer')
+    manager = layer.styleManager()
+    if manager is None:
+        raise RuntimeError('QGIS layer has no style manager')
+    if str(style_name) not in {str(n) for n in manager.styles()}:
+        raise ValueError(f'Unknown QGIS named style: {style_name}')
+    previous = str(manager.currentStyle())
+    if previous == str(style_name):
+        return _extract_qgis_layer_style(self, layer, feat=feat, fallback=fallback)
+    project = QgsProject.instance()
+    was_dirty = bool(project.isDirty())
+    manager_block = layer_block = None
+    mode = None
     try:
-        sm = layer.styleManager()
-        prev = sm.currentStyle()
-        try:
-            sm.setCurrentStyle(str(style_name))
-        except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2192")
+        manager_block = manager.blockSignals(True)
+        layer_block = layer.blockSignals(True)
+        use_override = callable(getattr(manager, 'setOverrideStyle', None)) \
+            and callable(getattr(manager, 'restoreOverrideStyle', None))
+        if use_override:
+            if not bool(manager.setOverrideStyle(str(style_name))):
+                raise RuntimeError(f'Unable to inspect QGIS override style {style_name!r}')
+            mode = 'override'
+        else:
+            if not bool(manager.setCurrentStyle(str(style_name))):
+                raise RuntimeError(f'Unable to inspect QGIS named style {style_name!r}')
+            mode = 'current'
         return _extract_qgis_layer_style(self, layer, feat=feat, fallback=fallback)
     finally:
         try:
-            if sm is not None and prev:
-                sm.setCurrentStyle(prev)
-        except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2199")
-
+            if mode == 'override':
+                if not manager.restoreOverrideStyle():
+                    qcv_log(f'Unable to restore temporary QGIS style for {layer.name()!r}', 'QGIS-STYLE', 'CRITICAL')
+            elif mode == 'current':
+                if not manager.setCurrentStyle(previous):
+                    qcv_log(f'Unable to restore native style {previous!r} for {layer.name()!r}', 'QGIS-STYLE', 'CRITICAL')
+        except Exception as exc:
+            _qcv_suppress(exc, 'core/_utils_ops.py:restore_named_qgis_style')
+        finally:
+            if layer_block is not None:
+                try:
+                    layer.blockSignals(layer_block)
+                except Exception as exc:
+                    _qcv_suppress(exc, 'core/_utils_ops.py:restore_layer_signals')
+            if manager_block is not None:
+                try:
+                    manager.blockSignals(manager_block)
+                except Exception as exc:
+                    _qcv_suppress(exc, 'core/_utils_ops.py:restore_style_signals')
+            try:
+                if project.isDirty() != was_dirty:
+                    project.setDirty(was_dirty)
+            except Exception as exc:
+                _qcv_suppress(exc, 'core/_utils_ops.py:restore_style_dirty_flag')
 
 def apply_qgis_theme_to_overlays(self, scope='pdv'):
 
@@ -3003,6 +3087,15 @@ def apply_qgis_theme_to_overlays(self, scope='pdv'):
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, 'core/_utils_ops.py:clear-base-theme')
         return
+
+
+    previous_theme = str(getattr(self, '_qcv_applied_theme_name', '') or '').strip()
+    if (previous_theme and previous_theme != theme_name
+            and not bool(getattr(self, '_processing_runtime', False))):
+        try:
+            _overlay_store_theme_avr_styles(self, previous_theme, getattr(self, 'layer_styles', []) or [])
+        except Exception as _qcv_exc:
+            _qcv_suppress(_qcv_exc, 'core/_utils_ops.py:save-outgoing-theme-avr')
 
     try:
         self._settings.setValue('QCALVIEW/theme_name', theme_name)
@@ -3044,16 +3137,18 @@ def apply_qgis_theme_to_overlays(self, scope='pdv'):
             except Exception:
                 _sync_layer_style_from_qgis(self, sty, feat=None)
             _sync_layer_labels_from_qgis(self, sty)
+            try:
+                _global_fallback = _overlay_read_global_styles(self).get(str(lyr.id()))
+                _overlay_apply_theme_avr_style(self, sty, theme_name, fallback_data=_global_fallback)
+            except Exception as _qcv_exc:
+                _qcv_suppress(_qcv_exc, 'core/_utils_ops.py:theme-avr-restore')
             new_styles.append(sty)
             _watch_overlay_layer(self, lyr)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2256")
             continue
 
-    # Styles remain global by layer. The cockpit theme selector
-    # defines a project-level base inherited by every viewpoints. The page button
-    # still applies the same theme only to the current PDV (i.e. resets its
-    # local layer overrides to that base).
+
     theme_ids = set()
     for _sty in list(new_styles):
         try:
@@ -3062,8 +3157,17 @@ def apply_qgis_theme_to_overlays(self, scope='pdv'):
             _overlay_store_global_style(self, _sty)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:theme-global-style")
+    try:
+        _theme_controlled_ids = set(_camera_theme_controlled_layer_ids(self))
+    except Exception:
+        _theme_controlled_ids = set()
+    _explicit_global_ids = set(_overlay_read_forced_global_layer_ids(self))
     for _lid in _overlay_read_global_layer_ids(self):
         if _lid in theme_ids:
+            continue
+
+
+        if str(_lid) in _theme_controlled_ids and str(_lid) not in _explicit_global_ids:
             continue
         try:
             _lyr = QgsProject.instance().mapLayer(str(_lid))
@@ -3071,6 +3175,7 @@ def apply_qgis_theme_to_overlays(self, scope='pdv'):
                 continue
             _sty = LayerStyle(layer=_lyr)
             _overlay_apply_global_style(self, _sty)
+            _overlay_apply_theme_avr_style(self, _sty, theme_name, fallback_data=_overlay_read_global_styles(self).get(str(_lid)))
             new_styles.append(_sty)
             _watch_overlay_layer(self, _lyr)
         except Exception as _qcv_exc:
@@ -3082,9 +3187,8 @@ def apply_qgis_theme_to_overlays(self, scope='pdv'):
                 self._project_set_base_theme(theme_name, [str(lyr.id()) for lyr in layers if lyr is not None])
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, 'core/_utils_ops.py:base-theme-project-state')
-        # Rebuild the current PDV from the new base while preserving its v5
-        # local additions/removals/visibility overrides. Other PDVs inherit
-        # this base automatically when they are loaded.
+
+
         restored = False
         try:
             fid = getattr(self, '_camera_current_fid', None)
@@ -3098,6 +3202,13 @@ def apply_qgis_theme_to_overlays(self, scope='pdv'):
                 self._refresh_layer_list_labels(0 if self.layer_styles else -1)
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2825")
+
+
+        if not bool(getattr(self, '_processing_runtime', False)):
+            try:
+                _overlay_autosave_current_visual_state(self)
+            except Exception as _qcv_exc:
+                _qcv_suppress(_qcv_exc, 'core/_utils_ops.py:r13-theme-state-sanitize')
     else:
         self.layer_styles = new_styles
         try:
@@ -3116,6 +3227,7 @@ def apply_qgis_theme_to_overlays(self, scope='pdv'):
             _apply_theme_to_qgis_canvas(self, theme_name)
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:theme_apply_canvas")
+    self._qcv_applied_theme_name = theme_name
     _queue_overlay_style_refresh(self)
 
 
@@ -3137,7 +3249,7 @@ def _queue_overlay_style_refresh(self, delay_ms=15):
         if timer is None:
             timer = QTimer(self)
             timer.setSingleShot(True)
-            timer.timeout.connect(self.render_preview)
+            timer.timeout.connect(self._request_live_preview)
             self._style_refresh_timer = timer
         else:
             timer.stop()
@@ -3146,15 +3258,49 @@ def _queue_overlay_style_refresh(self, delay_ms=15):
 
 
         try:
-            QTimer.singleShot(max(0, int(delay_ms)), self.render_preview)
+            QTimer.singleShot(max(0, int(delay_ms)), self._request_live_preview)
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2300")
 
-def _on_qgis_theme_auto_sync_toggled(self, checked: bool):
+_THEME_AUTO_SYNC_ENTRY = 'theme_auto_sync'
+_THEME_APPLY_TO_QGIS_ENTRY = 'theme_apply_to_qgis'
+
+def _read_project_bool_entry(key: str, default=False) -> bool:
     try:
-        self._settings.setValue('QCALVIEW/theme_auto_sync', bool(checked))
+        raw, found = QgsProject.instance().readEntry('QCALVIEW', str(key), '')
+        if not found:
+            return bool(default)
+        if isinstance(raw, bool):
+            return bool(raw)
+        return str(raw).strip().lower() in ('1', 'true', 'yes', 'on')
+    except Exception:
+        return bool(default)
+
+def _write_project_bool_entry(key: str, value: bool) -> bool:
+    try:
+
+        return bool(QgsProject.instance().writeEntry(
+            'QCALVIEW', str(key), 'true' if bool(value) else 'false'
+        ))
     except Exception as _qcv_exc:
-        _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2307")
+        _qcv_suppress(_qcv_exc, 'core/_utils_ops.py:write_project_bool_entry')
+        return False
+
+def _set_checked_silently(widget, checked: bool):
+    if widget is None:
+        return
+    old_block = widget.blockSignals(True)
+    try:
+        widget.setChecked(bool(checked))
+    finally:
+        widget.blockSignals(old_block)
+
+def _on_qgis_theme_auto_sync_toggled(self, checked: bool, persist=True):
+
+
+    if bool(persist) and not bool(getattr(self, '_processing_runtime', False)):
+        _write_project_bool_entry(_THEME_AUTO_SYNC_ENTRY, bool(checked))
+
     coll = _qgis_theme_collection()
     if coll is None:
         return
@@ -3163,48 +3309,51 @@ def _on_qgis_theme_auto_sync_toggled(self, checked: bool):
 
     def _sync_if_current(*_args):
         try:
-            # QCALVIEW may update a theme explicitly after a one-shot style export.
-            # Ignore the resulting collection signals while that transaction is active:
-            # rebuilding/reapplying here can fight QGIS' native eye/theme selector.
+
+
             if getattr(self, '_suspend_theme_auto_apply', False):
                 return
             self.refresh_qgis_themes()
             if bool(getattr(self, 'cb_theme_auto_sync', None) and self.cb_theme_auto_sync.isChecked()):
                 self.apply_qgis_theme_to_overlays(scope='base')
         except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2321")
+            _qcv_suppress(_qcv_exc, "core/_utils_ops.py:theme_auto_sync_callback")
 
     if checked and not getattr(self, '_ui_initializing', False) and not getattr(self, '_suspend_theme_auto_apply', False):
         try:
             QTimer.singleShot(0, lambda: self.apply_qgis_theme_to_overlays(scope='base'))
         except Exception as _qcv_exc:
-            _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2327")
+            _qcv_suppress(_qcv_exc, "core/_utils_ops.py:theme_auto_sync_apply")
     if checked and not self._qgis_theme_sync_connected:
         for sig_name in ('mapThemesChanged', 'mapThemeChanged'):
             try:
                 getattr(coll, sig_name).connect(_sync_if_current)
             except Exception as _qcv_exc:
-                _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2333")
+                _qcv_suppress(_qcv_exc, "core/_utils_ops.py:theme_auto_sync_connect")
         self._qgis_theme_sync_connected = True
 
+def _on_qgis_theme_apply_to_qgis_toggled(self, checked: bool):
+    if bool(getattr(self, '_processing_runtime', False)):
+        return
+    _write_project_bool_entry(_THEME_APPLY_TO_QGIS_ENTRY, bool(checked))
+
 def _restore_qgis_theme_settings(self):
-    try:
-        auto = str(self._settings.value('QCALVIEW/theme_auto_sync', 'false')).lower() in ('1','true','yes','on')
-    except Exception:
-        auto = False
+
+    auto = _read_project_bool_entry(_THEME_AUTO_SYNC_ENTRY, False)
+    apply_canvas = _read_project_bool_entry(_THEME_APPLY_TO_QGIS_ENTRY, False)
     try:
         project_theme = self._project_base_theme_name() if hasattr(self, '_project_base_theme_name') else ''
         theme_name = str(project_theme or self._settings.value('QCALVIEW/theme_name', '') or '')
     except Exception:
         theme_name = ''
+
+
     try:
-        self.cb_theme_auto_sync.setChecked(bool(auto))
+        _set_checked_silently(getattr(self, 'cb_theme_auto_sync', None), auto)
     except Exception as _qcv_exc:
-        _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2349")
+        _qcv_suppress(_qcv_exc, "core/_utils_ops.py:restore_theme_auto_sync")
     try:
-        apply_canvas = str(self._settings.value('QCALVIEW/theme_apply_to_qgis', 'false')).lower() in ('1','true','yes','on')
-        if getattr(self, 'cb_theme_apply_to_qgis', None) is not None:
-            self.cb_theme_apply_to_qgis.setChecked(bool(apply_canvas))
+        _set_checked_silently(getattr(self, 'cb_theme_apply_to_qgis', None), apply_canvas)
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:restore_theme_apply_canvas")
     try:
@@ -3215,7 +3364,7 @@ def _restore_qgis_theme_settings(self):
                 if auto and not getattr(self, '_ui_initializing', False) and not getattr(self, '_suspend_theme_auto_apply', False):
                     QTimer.singleShot(0, lambda: self.apply_qgis_theme_to_overlays(scope='base'))
     except Exception as _qcv_exc:
-        _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2358")
+        _qcv_suppress(_qcv_exc, "core/_utils_ops.py:restore_theme_settings")
 
 def _prune_missing_overlay_layers(self):
     changed = False
@@ -3247,7 +3396,7 @@ def _on_project_layers_removed(self, *args):
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2389")
         try:
-            self.render_preview()
+            self._request_live_preview()
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2393")
 
@@ -3328,14 +3477,13 @@ def _watch_overlay_layer(self, layer):
             try:
                 mv = getattr(self, '_multiview', None)
                 if mv is not None and mv.has_viewers():
-                    # Context swaps performed by the central coordinator may emit
-                    # renderer/style signals. They are not scene edits and must not
-                    # schedule another render pass.
+
+
                     if mv.internal:
                         return
                     mv.notify_scene_changed(reason='overlay-layer')
-                    # Multi-View scene edits are always live by design. Refresh
-                    # the active view too; secondary views are coordinated centrally.
+
+
                     timer = getattr(self, '_camera_live_refresh_timer', None)
                     if timer is not None:
                         timer.start(140)
@@ -3408,7 +3556,7 @@ def _add_overlay_layer_object(self, lyr, apply_all_pdvs=False):
                     _qcv_suppress(_qcv_exc, "core/_utils_ops.py:3115")
                 self._refresh_layer_list_labels()
                 try:
-                    self.render_preview()
+                    self._request_live_preview()
                 except Exception as _qcv_exc:
                     _qcv_suppress(_qcv_exc, "core/_utils_ops.py:3120")
                 return True
@@ -3447,7 +3595,7 @@ def _add_overlay_layer_object(self, lyr, apply_all_pdvs=False):
     sty = LayerStyle(layer=lyr)
     _sync_layer_style_from_qgis(self, sty, feat=None)
     _sync_layer_labels_from_qgis(self, sty)
-    # If this layer already has a QCALVIEW style from another PDV, reuse it.
+
     _overlay_apply_global_style(self, sty)
     self.layer_styles.append(sty)
     _watch_overlay_layer(self, lyr)
@@ -3464,10 +3612,10 @@ def _add_overlay_layer_object(self, lyr, apply_all_pdvs=False):
         _invalidate_overlay_layer_cache(self, lyr.id())
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:add-overlay-cache")
-    # Persist presence immediately so switching PDV no longer requires the
-    # explicit camera/state save button.
+
+
     _overlay_autosave_current_visual_state(self)
-    self.render_preview()
+    self._request_live_preview()
     return True
 
 
@@ -3510,13 +3658,13 @@ def remove_layer(self):
         except Exception:
             lid = ''
         if lid and _overlay_is_layer_global(self, lid):
-            # Global presence is deliberately exclusive: removing it from
-            # QCALVIEW removes it from every PDV, as requested.
+
+
             _overlay_remove_layer_globally(self, lid)
         self.layer_styles.pop(row)
         self._refresh_layer_list_labels(min(row, len(self.layer_styles)-1))
         _overlay_autosave_current_visual_state(self)
-        self.render_preview()
+        self._request_live_preview()
 
 def current_style(self):
     row = self.list_layers.currentRow()
@@ -3529,7 +3677,7 @@ def move_up(self):
         self.layer_styles.insert(idx-1, self.layer_styles.pop(idx))
         self._refresh_layer_list_labels(idx-1)
         _overlay_autosave_current_visual_state(self)
-        self.render_preview()
+        self._request_live_preview()
 
 def move_down(self):
     sty, idx = self.current_style()
@@ -3537,7 +3685,7 @@ def move_down(self):
         self.layer_styles.insert(idx+1, self.layer_styles.pop(idx))
         self._refresh_layer_list_labels(idx+1)
         _overlay_autosave_current_visual_state(self)
-        self.render_preview()
+        self._request_live_preview()
 
 def _finite_uv(self, uv):
     if not uv:
@@ -3623,56 +3771,151 @@ def _azimuth_deg(self, dx, dy):
 def _elev_deg(self, dz, horiz):
     return math.degrees(math.atan2(dz, max(horiz, 1e-9)))
 
-def _make_z_sampler(self, dem_layer, cam_crs):
+def _make_z_sampler(self, dem_layer, cam_crs, *, interpolate=False):
 
-    if not isinstance(dem_layer, QgsRasterLayer):
-        return None, None
-    if not dem_layer.isValid():
-        return None, None
 
+
+    if not isinstance(dem_layer, QgsRasterLayer) or not dem_layer.isValid():
+        return None, None
     dem_crs = dem_layer.crs()
     tr = None if dem_crs == cam_crs else QgsCoordinateTransform(
         cam_crs, dem_crs, QgsProject.instance()
     )
-    provider = dem_layer.dataProvider()
+    try:
+        from qgis.PyQt import sip
+    except ImportError:
+        sip = None
+    source_layer = dem_layer
+    from qgis.core import Qgis
+    owned_provider = None
+    # QGIS 4: keep raster provider access tied to the live layer on its owning thread.
+    # Avoid an independently owned SIP clone in this compatibility path.
+    if int(Qgis.QGIS_VERSION_INT) < 40000:
+        try:
+            provider = source_layer.dataProvider()
+            if provider is not None and callable(getattr(provider, 'clone', None)):
+                owned_provider = provider.clone()
+        except (RuntimeError, AttributeError, TypeError) as exc:
+            _qcv_suppress(exc, 'core/_utils_ops.py:dem_provider_clone')
+
     cache = {}
+    status = {'invalid_samples': 0, 'owned_provider': owned_provider is not None}
     _CACHE_MAX = 65536
-    _p_cam_reuse = QgsPointXY(0.0, 0.0)
+
+    def _provider_for_sample():
+        try:
+            if sip is not None and sip.isdeleted(source_layer):
+                return None
+            if not source_layer.isValid():
+                return None
+            if owned_provider is not None:
+                live = owned_provider
+            else:
+                from qgis.PyQt.QtCore import QThread
+                if QThread.currentThread() != source_layer.thread():
+                    raise RuntimeError('Raster sampling must run on the layer owning thread')
+                live = source_layer.dataProvider()
+            if live is None or (sip is not None and sip.isdeleted(live)):
+                return None
+            return live
+        except (RuntimeError, AttributeError, TypeError):
+            return None
+
+    def _invalid(reason):
+        status['invalid_samples'] += 1
+        if status['invalid_samples'] == 1:
+            qcv_log('DEM provider unavailable or NoData encountered (ground altitude uses 0 m fallback); '
+                    + str(reason), 'TERRAIN', 'WARNING')
+        return 0.0, False
+
+    def _provider_elevation(live, point):
+        result = live.sample(point, 1)
+        if not isinstance(result, (tuple, list)) or len(result) < 2 or not result[1]:
+            return float('nan')
+        return float(result[0])
+
+    nx, ny = source_layer.width(), source_layer.height()
+    extent = source_layer.extent()
+    cell_w = extent.width() / nx if nx > 0 else 0.
+    cell_h = extent.height() / ny if ny > 0 else 0.
+    use_grid = interpolate and cell_w > 0. and cell_h > 0.
+
+    @lru_cache(maxsize=_CACHE_MAX)
+    def _node_elevation(col, row):
+        live = _provider_for_sample()
+        if live is None:
+            return float('nan')
+        return _provider_elevation(live, QgsPointXY(
+            extent.xMinimum() + (col + .5) * cell_w,
+            extent.yMaximum() - (row + .5) * cell_h))
+
+    def _interpolated_elevation(point):
+        col = (point.x() - extent.xMinimum()) / cell_w
+        row = (extent.yMaximum() - point.y()) / cell_h
+        if not (0. <= col < nx and 0. <= row < ny):
+            return float('nan')
+        nearest = _node_elevation(int(col), int(row))
+        if not math.isfinite(nearest):
+            return float('nan')
+        u = min(max(0., col - .5), nx - 1)
+        v = min(max(0., row - .5), ny - 1)
+        x, y = int(u), int(v)
+        x1, y1 = min(x + 1, nx - 1), min(y + 1, ny - 1)
+        fx, fy = u - x, v - y
+        area = ((x, y, (1 - fx) * (1 - fy)), (x1, y, fx * (1 - fy)),
+                (x, y1, (1 - fx) * fy), (x1, y1, fx * fy))
+        elevation = 0.
+        for column, row, weight in area:
+            if weight:
+                value = _node_elevation(column, row)
+                if not math.isfinite(value):
+                    return nearest
+                elevation += weight * value
+        return elevation
+
+    def _sample_xy_cam_uncached_with_validity(x, y):
+        try:
+            x, y = float(x), float(y)
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return _invalid('non-finite point coordinates')
+            live = _provider_for_sample()
+            if live is None:
+                return _invalid('raster provider unavailable')
+            p_cam = QgsPointXY(x, y)
+            p_dem = p_cam if tr is None else tr.transform(p_cam)
+            z = _interpolated_elevation(p_dem) if use_grid else _provider_elevation(live, p_dem)
+            if not math.isfinite(z):
+                return _invalid('provider returned NoData or non-finite elevation')
+            return z, True
+        except (RuntimeError, ValueError, TypeError, OverflowError) as exc:
+            return _invalid(f'{type(exc).__name__}: {exc}')
 
     def _sample_xy_cam_uncached(x, y):
-        x = float(x); y = float(y)
-        try:
-            _p_cam_reuse.setX(x)
-            _p_cam_reuse.setY(y)
-            p_dem = _p_cam_reuse if tr is None else tr.transform(_p_cam_reuse)
-            val = provider.sample(p_dem, 1)
-            z = val[0] if val else None
-            z = float(z)
-            if not math.isfinite(z):
-                z = 0.0
-        except Exception:
-            z = 0.0
-        return float(z)
+        return _sample_xy_cam_uncached_with_validity(x, y)[0]
 
     def _sample_xy_cam(x, y):
         x = float(x); y = float(y)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return _invalid('non-finite point coordinates')[0]
         key = (round(x, 1), round(y, 1))
         if key in cache:
-            return float(cache[key])
-        z = _sample_xy_cam_uncached(x, y)
+            return cache[key]
+        z, valid = _sample_xy_cam_uncached_with_validity(x, y)
         if len(cache) >= _CACHE_MAX:
             cache.clear()
-        cache[key] = float(z)
-        return float(z)
+
+        if valid:
+            cache[key] = z
+        return z
 
     def sample_z_single(pt_xy_cam):
         try:
             return _sample_xy_cam(pt_xy_cam.x(), pt_xy_cam.y())
-        except Exception:
+        except (AttributeError, TypeError):
             try:
                 return _sample_xy_cam(pt_xy_cam[0], pt_xy_cam[1])
-            except Exception:
-                return 0.0
+            except (IndexError, ValueError, TypeError, RuntimeError) as exc:
+                return _invalid(f'point coordinate: {exc}')[0]
 
     def _coerce_points_array(points_xy_cam):
         try:
@@ -3685,17 +3928,16 @@ def _make_z_sampler(self, dem_layer, cam_crs):
                 for pt in points_xy_cam:
                     try:
                         vals.append((float(pt.x()), float(pt.y())))
-                    except Exception:
+                    except (AttributeError, TypeError):
                         vals.append((float(pt[0]), float(pt[1])))
                 pts = np.asarray(vals, dtype=np.float64)
-        except Exception:
+        except (ValueError, TypeError, IndexError):
             return np.empty((0, 2), dtype=np.float64)
-        if pts.size == 0:
+        if pts.size == 0 or pts.ndim != 2 or pts.shape[1] < 2:
             return np.empty((0, 2), dtype=np.float64)
         return pts
 
     def sample_z_batch(points_xy_cam):
-
         pts = _coerce_points_array(points_xy_cam)
         if pts.size == 0:
             return np.empty((0,), dtype=np.float64)
@@ -3705,7 +3947,6 @@ def _make_z_sampler(self, dem_layer, cam_crs):
         return out
 
     def sample_z_batch_uncached(points_xy_cam):
-
         pts = _coerce_points_array(points_xy_cam)
         if pts.size == 0:
             return np.empty((0,), dtype=np.float64)
@@ -3714,14 +3955,29 @@ def _make_z_sampler(self, dem_layer, cam_crs):
             out[i] = _sample_xy_cam_uncached(pts[i, 0], pts[i, 1])
         return out
 
+    def sample_z_terrain(points_xy_cam):
+        pts = _coerce_points_array(points_xy_cam)
+        out = np.full(len(pts), np.nan, dtype=np.float64)
+        for i, (x, y) in enumerate(pts[:, :2]):
+            z, valid = _sample_xy_cam_uncached_with_validity(x, y)
+            if valid:
+                out[i] = z
+        return out
+
+    def sample_z_checked(pt):
+        try:
+            return _sample_xy_cam_uncached_with_validity(float(pt.x()), float(pt.y()))
+        except (AttributeError, TypeError):
+            return _sample_xy_cam_uncached_with_validity(float(pt[0]), float(pt[1]))
+
+    sample_z_single.sample_checked = sample_z_checked
     sample_z_single.batch = sample_z_batch
     sample_z_single.batch_uncached = sample_z_batch_uncached
+    sample_z_single.batch_terrain = sample_z_terrain
     sample_z_single.xy = _sample_xy_cam
     sample_z_single.xy_uncached = _sample_xy_cam_uncached
-    def clear_cache():
-        cache.clear()
-
-    sample_z_single.clear_cache = clear_cache
+    sample_z_single.clear_cache = cache.clear
+    sample_z_single.status = status
     sample_z_single._qcv_unified_ground_sampler = True
     return sample_z_single, tr
 
@@ -3744,7 +4000,110 @@ def _style_item_text(sty):
     return f"{name} — {', '.join(tags)}" if tags else name
 
 
+def _watch_qgis_3d_settings(self):
+
+    hooks = getattr(self, '_qcv_3d_watchers', None)
+    if hooks is None:
+        hooks = set()
+        self._qcv_3d_watchers = hooks
+    import weakref
+    owner = weakref.ref(self)
+    for style in tuple(getattr(self,'layer_styles',()) or ()):
+        lyr = getattr(style,'layer',None)
+        if lyr is None:
+            continue
+        try:
+            lid = str(lyr.id())
+        except (AttributeError, RuntimeError):
+            continue
+        if lid in hooks:
+            continue
+        def _changed(*_unused, _lid=lid):
+            panel = owner()
+            if panel is None:
+                return
+            for name in ('_feature_style_cache','_geom_cache','_render_cache','_overlay_cache'):
+                cache = getattr(panel,name,None)
+                if isinstance(cache,dict):
+                    cache.clear()
+            if isinstance(getattr(panel,'_layer_cache_versions',None),dict):
+                panel._layer_cache_versions[_lid] = panel._layer_cache_versions.get(_lid,0) + 1
+            try:
+
+                panel._request_live_preview()
+            except (AttributeError, RuntimeError):
+                pass
+            if not bool(getattr(panel, '_qcv_3d_list_refresh_pending', False)):
+                panel._qcv_3d_list_refresh_pending = True
+                def _refresh():
+                    target=owner()
+                    if target is None:
+                        return
+                    target._qcv_3d_list_refresh_pending = False
+                    try:
+                        target._refresh_layer_list_labels()
+                    except (AttributeError, RuntimeError):
+                        pass
+                QTimer.singleShot(90,_refresh)
+        any_connected=False
+        ep = None
+        try:
+            ep=lyr.elevationProperties()
+        except (AttributeError, RuntimeError):
+            pass
+        for target,signal in ((ep,'changed'),(lyr,'renderer3DChanged'),
+                              (lyr,'styleChanged'),(lyr,'willBeDeleted')):
+            try:
+                s=getattr(target,signal)
+                s.connect(_changed)
+                any_connected=True
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+        if any_connected:
+            hooks.add(lid)
+
+
+def _update_height_field_warning(self, *_args):
+    """Non-modal warning for every visible layer with a missing height field."""
+    widget = getattr(self, 'lbl_height_field_warning', None)
+    if widget is None:
+        return
+    try:
+        configured_global = str(self.txt_hfield.text() or '').strip()
+        missing = []
+        for style in (getattr(self, 'layer_styles', None) or []):
+            if not getattr(style, 'visible', True) or not getattr(style, 'enable_25d', True):
+                continue
+            layer = getattr(style, 'layer', None)
+            if layer is None:
+                continue
+            issue = height_field_issue(style, configured_global, layer)
+            if issue is not None:
+                missing.append((layer.name(), issue[1], not str(getattr(style, 'height_field_override', '') or '').strip()))
+        if not missing:
+            widget.setVisible(False)
+            widget.setText('')
+            widget.setToolTip('')
+            self.txt_hfield.setStyleSheet('')
+            self.txt_hfield.setToolTip(tr('Empty: constant height. Configured fields are checked separately for every layer.'))
+            return
+        widget.setText(tr('Height attribute not found: default heights will be used for %1 layer(s).').replace('%1', str(len(missing))))
+        widget.setToolTip('\n'.join(f"{name}: {field}" for name, field, _shared in missing))
+        widget.setVisible(True)
+        # Only highlight the shared field control if it is the invalid source.
+        shared_invalid = any(shared and field == configured_global
+                             for _name, field, shared in missing)
+        self.txt_hfield.setStyleSheet('border: 1px solid #c77d14;' if shared_invalid else '')
+        self.txt_hfield.setToolTip(widget.toolTip())
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        qcv_log(f'Field validation could not refresh: {exc}', '2.5D/HEIGHT', 'WARNING')
+
+
 def _refresh_layer_list_labels(self, current_row=None):
+    try:
+        _watch_qgis_3d_settings(self)
+    except (AttributeError, RuntimeError):
+        pass
     try:
         if current_row is None:
             current_row = self.list_layers.currentRow()
@@ -3764,10 +4123,10 @@ def _refresh_layer_list_labels(self, current_row=None):
                 except Exception as _qcv_exc:
                     _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2878")
                 self.list_layers.insertRow(i)
+                lyr = getattr(sty, 'layer', None)
                 try:
-                    lyr = sty.layer
                     name = lyr.name() if lyr else '(layer)'
-                except Exception:
+                except (AttributeError, RuntimeError):
                     name = '(layer)'
                 visible = QTableWidgetItem(tr(''))
                 visible.setTextAlignment(QC.Qt_AlignmentFlag_AlignCenter)
@@ -3785,15 +4144,36 @@ def _refresh_layer_list_labels(self, current_row=None):
                     ))
                 except Exception:
                     _scope_global = False
+                _height_issue = height_field_issue(sty, self.txt_hfield.text().strip(), lyr)
+                if _height_issue is not None:
+                    _name_item.setToolTip(tr('Height field "%1" not found: default height will be used.').replace('%1', _height_issue[1]))
+                    _name_item.setForeground(QBrush(QColor(172, 88, 8)))
                 self.list_layers.setItem(i, 1, _name_item)
 
-                h = getattr(sty, 'default_height_override', None)
+                _native_3d_spec = None
+                if str(getattr(sty,'geometry_source','custom')) == 'qgis':
+                    try:
+                        from ._qgis3d_bridge import read_layer_spec
+                        _native_3d_spec = read_layer_spec(sty.layer)
+                    except (ValueError, AttributeError, RuntimeError, TypeError):
+                        pass
+                h = (_native_3d_spec['extrusion_height'] if _native_3d_spec is not None
+                     else getattr(sty, 'default_height_override', None))
                 if h is None:
                     try:
                         h = float(getattr(self, 'd_hdefault', None).value())
                     except Exception:
                         h = 0.0
-                self.list_layers.setItem(i, 2, QTableWidgetItem(tr(f"{float(h):.2f} m")))
+                _height_item = QTableWidgetItem(tr(f"{float(h):.2f} m"))
+                if _height_issue is not None:
+                    _height_item.setToolTip(tr('Height field "%1" not found: default height will be used.').replace('%1', _height_issue[1]))
+                    _height_item.setForeground(QBrush(QColor(172, 88, 8)))
+                else:
+                    _used_height_field = configured_height_field(sty, self.txt_hfield.text().strip())
+                    if _used_height_field:
+                        _height_item.setToolTip(tr('Attribute "%1" takes priority; %2 m is the fallback height.').replace('%1', _used_height_field).replace('%2', f'{float(h):.2f}'))
+                        _height_item.setText(tr(f"{float(h):.2f} m*"))
+                self.list_layers.setItem(i, 2, _height_item)
 
                 mode = []
                 if _scope_global:
@@ -3802,6 +4182,16 @@ def _refresh_layer_list_labels(self, current_row=None):
                     mode.append('Fill')
                 if getattr(sty, 'enable_25d', True):
                     mode.append('2,5D')
+                if _native_3d_spec is not None:
+                    mode.append('3D QGIS: '+str(_native_3d_spec['altitude_mode']))
+                    mode.append('Extr:'+str(_native_3d_spec['extrusion_mode']))
+                else:
+                    if getattr(sty,'geometry_source','custom') == 'qgis':
+                        mode.append('3D QGIS: indisponible')
+                    if getattr(sty, 'altitude_mode', 'terrain') != 'terrain':
+                        mode.append('Z:' + str(getattr(sty, 'altitude_mode', 'terrain')))
+                    if getattr(sty, 'extrusion_mode', 'up') != 'up':
+                        mode.append('Extr:' + str(getattr(sty, 'extrusion_mode', 'up')))
                 if getattr(sty, 'show_labels', False):
                     mode.append('Labels')
                 if bool(getattr(sty, 'schematic_enabled', False)) and str(getattr(sty, 'schematic_symbol_id', '') or ''):
@@ -3843,9 +4233,7 @@ def _refresh_layer_list_labels(self, current_row=None):
                 except Exception:
                     self.list_layers.setItem(i, 5, QTableWidgetItem(tr(qstyle)))
 
-                # Global overlays are visually distinguished from PDV-local ones.
-                # Keep the tint deliberately light so checkboxes/text remain readable
-                # and the native selection highlight still wins when the row is selected.
+
                 if _scope_global:
                     try:
                         _global_bg = QColor(218, 238, 255, 255)
@@ -3864,6 +4252,7 @@ def _refresh_layer_list_labels(self, current_row=None):
                 self.list_layers.blockSignals(False)
             except Exception as _qcv_exc:
                 _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2951")
+            _update_height_field_warning(self)
             return
 
 
@@ -3876,7 +4265,6 @@ def _refresh_layer_list_labels(self, current_row=None):
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2961")
 
 
-
 def _on_layer_table_item_changed(self, item):
 
     try:
@@ -3887,6 +4275,7 @@ def _on_layer_table_item_changed(self, item):
         if row < 0 or row >= len(styles):
             return
         styles[row].visible = (item.checkState() == QC.Qt_CheckState_Checked)
+        _update_height_field_warning(self)
         try:
             if (styles[row].visible and bool(getattr(self, 'cb_theme_apply_to_qgis', None)
                                              and self.cb_theme_apply_to_qgis.isChecked())):
@@ -3900,7 +4289,7 @@ def _on_layer_table_item_changed(self, item):
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2979")
         _overlay_autosave_current_visual_state(self)
         try:
-            self.render_preview()
+            self._request_live_preview()
         except Exception as _qcv_exc:
             _qcv_suppress(_qcv_exc, "core/_utils_ops.py:2983")
     except Exception as _qcv_exc:
@@ -3920,12 +4309,108 @@ def edit_style(self):
         return
     _plugin_dir = os.path.dirname(os.path.dirname(__file__))
     dlg = QDialog(self)
+    from ._camera_layer_ops import _camera_current_feature
     ui_path = os.path.join(_plugin_dir, 'ui', 'layer_style_dialog.ui')
     uic.loadUi(ui_path, dlg)
     dlg.setWindowTitle(tr(f"Style — {sty.layer.name() if getattr(sty, 'layer', None) else 'layer'}"))
     cb_use_qgis_style=dlg.cbUseQgisStyle; btn_color=dlg.btnColor; sp_width=dlg.spWidth; sp_opacity=dlg.spOpacity
     cb_fill_poly=dlg.cbFillPoly; btn_fill_color=dlg.btnFillColor; cb_fill_walls=dlg.cbFillWalls
     cb_25d=dlg.cb25d; le_hfield=dlg.leHField; sp_hdef=dlg.spHDef
+    from ._qgis3d_bridge import read_layer_spec, vertical_diagnostics, _camera_vertical_authid
+    cmb_geometry_source = QComboBox(dlg)
+    cmb_geometry_source.setObjectName('cmbGeometrySource_4041')
+    cmb_geometry_source.addItem(tr('QGIS — Hériter d’Élévation / Vue 3D'), 'qgis')
+    cmb_geometry_source.addItem(tr('QCALVIEW — Paramètres personnalisés'), 'custom')
+    _src = str(getattr(sty,'geometry_source','custom') or 'custom')
+    cmb_geometry_source.setCurrentIndex(max(0,cmb_geometry_source.findData(_src)))
+    dlg.form25d.insertRow(0, QLabel(tr('Source de géométrie 3D'),dlg), cmb_geometry_source)
+    scope = QComboBox(dlg)
+    scope.addItem(tr('Project'), 'project')
+    scope.addItem(tr('Current viewpoint'), 'viewpoint')
+    if _camera_current_feature(self) is None:
+        scope.model().item(1).setEnabled(False)
+    elif getattr(sty, '_qcv_local_only', False):
+        scope.setCurrentIndex(1)
+    dlg.form25d.insertRow(0, QLabel(tr('Style scope'), dlg), scope)
+
+    lbl_qgis_elevation = QLabel(dlg)
+    lbl_qgis_elevation.setWordWrap(True)
+    lbl_qgis_elevation.setTextInteractionFlags(QC.Qt_TextInteractionFlag_TextSelectableByMouse)
+    dlg.form25d.insertRow(1, QLabel(tr('Paramètres effectifs'),dlg), lbl_qgis_elevation)
+    btn_open_layer3d = QPushButton(tr('Ouvrir les propriétés QGIS de la couche…'), dlg)
+    dlg.form25d.insertRow(2, btn_open_layer3d)
+    def _update_layer_spec_summary():
+        try:
+            s = read_layer_spec(sty.layer)
+            h = float(s['extrusion_height'])
+            if s['extrusion_is_dynamic']:
+                extrusion = tr('Data-defined extrusion')
+            elif h != 0:
+                extrusion = tr('Extrusion %1 m').replace('%1', f'{h:g}')
+            else:
+                extrusion = tr('sans extrusion')
+            z_labels = {'geometry_z': tr('Z absolu des sommets 3D'),
+                        'absolute_z_value': tr('Absolute altitude'),
+                        'relative_z': tr('Z des sommets relatif au MNT'),
+                        'terrain': tr('Terrain MNT/MNS (historique)')}
+            binding = f" · {tr('Terrain binding')} {tr(s['binding'])}" if s['altitude_mode'] in ('terrain', 'relative_z') else ''
+            label = f"{s['source']} · {z_labels.get(s['altitude_mode'], s['altitude_mode'])}{binding} · {extrusion}"
+            label += tr(f" | échelle Z {s['z_scale']:g} | décalage {s['z_offset']:g} m")
+            label += '\n' + vertical_diagnostics(sty.layer, _camera_vertical_authid())
+            if s['warnings']:
+                label += '\n' + '; '.join(map(str,s['warnings']))
+            lbl_qgis_elevation.setText(label)
+        except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+            lbl_qgis_elevation.setText(tr('Impossible de lire les paramètres 3D QGIS : ') + str(exc))
+    _update_layer_spec_summary()
+    def _show_qgis_layer_properties(*_):
+        try:
+            self.iface.showLayerProperties(sty.layer)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+        _update_layer_spec_summary()
+    btn_open_layer3d.clicked.connect(_show_qgis_layer_properties)
+    def _update_geometry_source_controls(*_):
+        inherited = cmb_geometry_source.currentData() == 'qgis'
+        for widget in (cb_25d, le_hfield, sp_hdef, dlg.cmbAltitudeMode,
+                       dlg.leAbsoluteZField, dlg.cmbExtrusionMode):
+            widget.setEnabled(not inherited)
+        lbl_qgis_elevation.setVisible(inherited)
+        _update_layer_spec_summary()
+    cmb_geometry_source.currentIndexChanged.connect(_update_geometry_source_controls)
+
+    cmb_z_mode=dlg.cmbAltitudeMode; le_z_field=dlg.leAbsoluteZField; cmb_extrusion=dlg.cmbExtrusionMode
+    for title, key in ((tr('Terrain MNT/MNS (historique)'), 'terrain'),
+                       (tr('Z absolu des sommets 3D'), 'geometry_z'),
+                       (tr('Z des sommets relatif au MNT'), 'relative_z'),
+                       (tr('Z absolu depuis un attribut'), 'attribute_z')):
+        cmb_z_mode.addItem(title, key)
+    for title, key in ((tr('Vers le haut (+ hauteur)'), 'up'),
+                       (tr('Vers le bas (- hauteur)'), 'down'),
+                       (tr('Direction from the attribute sign'), 'signed'),
+                       (tr('Jusqu’au terrain MNT'), 'to_ground'),
+                       (tr('Aucune extrusion : surface 3D'), 'none')):
+        cmb_extrusion.addItem(title, key)
+    _selected_z = cmb_z_mode.findData(str(getattr(sty, 'altitude_mode', 'terrain')))
+    cmb_z_mode.setCurrentIndex(max(0, _selected_z))
+    _selected_extrude = cmb_extrusion.findData(str(getattr(sty, 'extrusion_mode', 'up')))
+    cmb_extrusion.setCurrentIndex(max(0, _selected_extrude))
+    le_z_field.setText(str(getattr(sty, 'absolute_z_field', '') or ''))
+    le_z_field.setToolTip(tr('Champ scalaire : même altitude absolue pour tous les sommets de cet objet.'))
+    dlg.lblGeomZHint.setStyleSheet('color: #666;')
+    def _update_3d_widgets(*_args):
+        z_mode = str(cmb_z_mode.currentData() or 'terrain')
+        le_z_field.setEnabled(z_mode == 'attribute_z' and cmb_geometry_source.currentData() != 'qgis')
+        dlg.lblZField.setEnabled(z_mode == 'attribute_z')
+        is_3d = z_mode in ('geometry_z', 'relative_z', 'attribute_z')
+        if is_3d and cmb_extrusion.currentData() == 'to_ground':
+            dlg.lblGeomZHint.setText(tr('To ground: polygon roof vertices retain their Z; wall feet follow the selected DEM.'))
+        else:
+            dlg.lblGeomZHint.setText(tr('Native Z is preserved; no vertical CRS transformation is applied.'))
+    cmb_z_mode.currentIndexChanged.connect(_update_3d_widgets)
+    cmb_extrusion.currentIndexChanged.connect(_update_3d_widgets)
+    _update_3d_widgets()
+    _update_geometry_source_controls()
     cb_schematic=dlg.cbSchematic; cmb_schematic_type=dlg.cmbSchematicType; cmb_schematic_family=dlg.cmbSchematicFamily
     cmb_schematic=dlg.cmbSchematic; btn_library=dlg.btnLibrary; btn_params=dlg.btnParams; btn_models=dlg.btnModels; btn_occ_height=dlg.btnOccHeight
 
@@ -3939,6 +4424,39 @@ def edit_style(self):
     cb_use_qgis_style.setChecked(bool(getattr(sty, 'use_qgis_style', True)))
     cb_25d.setChecked(bool(getattr(sty, 'enable_25d', True)))
     le_hfield.setText(tr(getattr(sty, 'height_field_override', '') or ''))
+    lbl_height_validation = QLabel(dlg)
+    lbl_height_validation.setWordWrap(True)
+    lbl_height_validation.setStyleSheet('color: #a14800; font-weight: 600;')
+    dlg.form25d.addRow(lbl_height_validation)
+    def _validate_layer_height_field(*_args):
+        if cmb_geometry_source.currentData() == 'qgis':
+            lbl_height_validation.setVisible(False)
+            return
+        from types import SimpleNamespace
+        simulated = SimpleNamespace(
+            geometry_source='custom',
+            height_field_override=le_hfield.text().strip(),
+            layer=sty.layer)
+        global_name = self.txt_hfield.text().strip()
+        issue = height_field_issue(simulated, global_name)
+        fallback_h = sp_hdef.value() or self.d_hdefault.value()
+        if issue is None:
+            field_in_use = configured_height_field(simulated, global_name)
+            if field_in_use:
+                lbl_height_validation.setStyleSheet('color: #446176;')
+                lbl_height_validation.setText(tr('Attribute "%1" takes priority; %2 m is the fallback height.').replace('%1', field_in_use).replace('%2', f'{fallback_h:g}'))
+                lbl_height_validation.setVisible(True)
+            else:
+                lbl_height_validation.setText('')
+                lbl_height_validation.setVisible(False)
+            return
+        lbl_height_validation.setStyleSheet('color: #a14800; font-weight: 600;')
+        lbl_height_validation.setText(tr('Height field "%1" is absent from this layer. Default: %2 m.').replace('%1', issue[1]).replace('%2', f'{fallback_h:g}'))
+        lbl_height_validation.setVisible(True)
+    le_hfield.textChanged.connect(_validate_layer_height_field)
+    cmb_geometry_source.currentIndexChanged.connect(_validate_layer_height_field)
+    sp_hdef.valueChanged.connect(_validate_layer_height_field)
+    _validate_layer_height_field()
     sp_hdef.setValue(float(getattr(sty, 'default_height_override', 0.0) or 0.0))
     cb_schematic.setChecked(bool(getattr(sty, 'schematic_enabled', False)))
 
@@ -4089,7 +4607,7 @@ def edit_style(self):
             if self._render_suspend_count == 0:
                 self._render_resume_requested = False
                 try:
-                    QTimer.singleShot(0, self.render_preview)
+                    QTimer.singleShot(0, self._request_live_preview)
                 except Exception as _qcv_exc:
                     _qcv_suppress(_qcv_exc, "core/_utils_ops.py:3185")
     cb_schematic.toggled.connect(_update_schematic_controls)
@@ -4161,8 +4679,8 @@ def edit_style(self):
             work.schematic_family = str(_tax_family or cmb_schematic_family.currentData() or 'all')
             work.schematic_params = dict(_schematic_params_work or {})
             work.schematic_asset_paths = list(_schematic_assets_work or [])[:3]
-        # Manual QCALVIEW labels are part of the one-shot style conversion.
-        # If native QGIS labels are selected, the exporter leaves them untouched.
+
+
         work.use_qgis_labels = bool(cb_use_qgis_labels.isChecked())
         work.show_labels = bool(cb_labels.isChecked())
         work.label_field = (le_field.text().strip() or None)
@@ -4191,8 +4709,8 @@ def edit_style(self):
                 theme_name = ''
                 theme_updated = False
                 try:
-                    # Updating a theme from the current canvas is safe only when
-                    # QCALVIEW is explicitly applying that theme to QGIS.
+
+
                     apply_theme_to_qgis = bool(getattr(self, 'cb_theme_apply_to_qgis', None) and self.cb_theme_apply_to_qgis.isChecked())
                     combo = getattr(self, 'cmb_qgis_theme', None)
                     if apply_theme_to_qgis and combo is not None:
@@ -4276,7 +4794,10 @@ def edit_style(self):
     cb_use_qgis_labels.toggled.connect(_toggle_manual_label_fields)
     _toggle_manual_label_fields()
 
-    if dialog_exec(dlg) != QC.QDialog_DialogCode_Accepted:
+
+    from ._render_modal_guard import run_modal_without_render
+    if run_modal_without_render(
+            self, dlg, dialog_exec, QTimer.singleShot) != QC.QDialog_DialogCode_Accepted:
         return
 
     sty.use_qgis_style = bool(cb_use_qgis_style.isChecked())
@@ -4292,6 +4813,10 @@ def edit_style(self):
         sty.qgis_dash_pattern = []
         if _normalize_qt_pen_style(getattr(sty, 'pen_style', QC.Qt_PenStyle_SolidLine)) == QC.Qt_PenStyle_CustomDashLine:
             sty.pen_style = QC.Qt_PenStyle_SolidLine
+    sty.geometry_source = str(cmb_geometry_source.currentData() or 'custom')
+    sty.altitude_mode = str(cmb_z_mode.currentData() or 'terrain')
+    sty.absolute_z_field = le_z_field.text().strip()
+    sty.extrusion_mode = str(cmb_extrusion.currentData() or 'up')
     sty.enable_25d = bool(cb_25d.isChecked())
     sty.height_field_override = le_hfield.text().strip()
     sty.default_height_override = None if float(sp_hdef.value()) <= 0.0 else float(sp_hdef.value())
@@ -4340,9 +4865,12 @@ def edit_style(self):
         self._refresh_layer_list_labels(idx)
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:3329")
-    # A QCALVIEW layer style is shared by every viewpoint where the layer is
-    # present. Visibility stays PDV-specific.
-    _overlay_store_global_style(self, sty)
+
+
+    sty._qcv_local_only = scope.currentData() == 'viewpoint'
+    if not sty._qcv_local_only:
+        _overlay_store_global_style(self, sty)
+        _overlay_store_theme_avr_style(self, sty)
     _overlay_autosave_current_visual_state(self)
     _queue_overlay_style_refresh(self)
 
@@ -4390,16 +4918,16 @@ def _get_base_scaled(self, W, H):
         self._base_cache[key] = img
     return img
 
-def _refresh_preview_and_viewer(self):
+def _refresh_preview_and_viewer(self, *_args, force=False):
     try:
-        self.render_preview()
+        if bool(force):
+            self.render_preview()
+        else:
+            self._request_live_preview()
     except Exception as _qcv_exc:
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:3385")
 
-    # Multi-View owns the displayed overlay while it is swapping PDV/camera
-    # contexts. overlay_image is a single renderer field and can still belong
-    # to the previously active viewer at this point. Copying it here is what
-    # makes the newly selected terminal display the previous PDV overlay.
+
     if bool(getattr(self, '_multiview_internal_render', False)):
         return
 
@@ -4435,7 +4963,7 @@ def _on_toggle_pdv_axis(self, checked: bool):
         _qcv_suppress(_qcv_exc, "core/_utils_ops.py:3411")
     if checked:
         try:
-            self.start_pick_pdv_center()  
+            self.start_pick_pdv_center()
             self._mb().pushMessage(tr('Image center'), tr('Click the map canvas at the point corresponding to the image centre.'), level=QC.Qgis_MessageLevel_Info, duration=5)
         except Exception as e:
             self._mb().pushWarning(tr('Image center'), tr(f"Unable to arm map-canvas click: {e}"))
