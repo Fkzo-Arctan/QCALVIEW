@@ -1,4 +1,4 @@
-PLUGIN_VERSION = "40.60"
-RELEASE_LABEL = f"{PLUGIN_VERSION} - 3D geometries, relief and occlusion"
+PLUGIN_VERSION = "40.61"
+RELEASE_LABEL = f"{PLUGIN_VERSION} - PolygonZ faces in panoramic projections"
 PUBLIC_ADVANCED_TOOLS_LIMITED = True
 PREVIEW_JOBS_GUARD_ENABLED = False

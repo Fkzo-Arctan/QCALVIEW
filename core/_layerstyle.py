@@ -100,7 +100,7 @@ def apply_pdv_qml_style(self, layer, qml_rel_path="core/style/STYLE-PDV.qml"):
     msg = ""
     raw_ret = None
     try:
-        ret = layer.loadNamedStyle(qml_path)
+        ret = layer.loadNamedStyle(qml_path, loadFromLocalDb=True)
         raw_ret = ret
         if isinstance(ret, tuple) and len(ret) >= 2:
             a, b = ret[0], ret[1]

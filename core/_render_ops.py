@@ -1724,7 +1724,12 @@ def _render_overlay(self, width, height):
                                 base_z_src, top_z_src = altitude_profiles(
                                     base_z_src, extrusion_mode=sty_eff.extrusion_mode,
                                     height=h, extrude=draw_2p5d)
-                            arr_ring, base_z_ring = _clean_world_polygon_ring(arr_src, base_z_src)
+                            # A non-extruded PolygonZ is a surface, not a 2D footprint.
+                            # The top and bottom of a facade can have identical XY.
+                            native_face = (_z_mode in ('geometry_z', 'relative_z')
+                                           and top_z_src is None)
+                            arr_ring, base_z_ring = _clean_world_polygon_ring(
+                                arr_src, base_z_src, keep_vertical=native_face)
                             if arr_ring.shape[0] < 3:
                                 continue
                             pts_cam_ring = [QgsPointXY(float(x), float(y)) for x, y in arr_ring]
@@ -1732,7 +1737,8 @@ def _render_overlay(self, width, height):
                             xyz_base = np.column_stack([arr_ring, base_z_ring])
                             xyz_top = None
                             if top_z_src is not None:
-                                _ring_top_xy, top_z_ring = _clean_world_polygon_ring(arr_src, top_z_src)
+                                _ring_top_xy, top_z_ring = _clean_world_polygon_ring(
+                                    arr_src, top_z_src, keep_vertical=False)
                                 if _ring_top_xy.shape != arr_ring.shape or not np.allclose(_ring_top_xy,arr_ring,atol=1e-8):
                                     qcv_log(f'{lyr.name()} | FID {feat.id()} : sommets toiture/base incompatibles','3D/Z','WARNING')
                                     continue
@@ -1758,7 +1764,8 @@ def _render_overlay(self, width, height):
                                     'maxdist':float(effective_maxdist),
                                 })
                             else:
-                                tri_indices = _panorama_tri_indices_cached(self,lyr,feat,_part_idx,arr_ring)
+                                tri_indices = _panorama_tri_indices_cached(
+                                    self, lyr, feat, _part_idx, xyz_base if native_face else arr_ring)
                                 if not tri_indices:
                                     continue
                                 surface_xyz = xyz_top if xyz_top is not None else xyz_base
@@ -5917,8 +5924,27 @@ def _panorama_feature_parts_cached(self, layer, feat, gtype, tr, fast_preview=Fa
     except Exception:
         return ()
 
+def _panorama_face_indices(vertices):
+    """Triangulate an open XY footprint or an XYZ face, preserving vertex indices."""
+    if vertices.shape[1] == 2:
+        return _earclip_triangulation_indices(vertices)
+
+    # Work near the origin to avoid cancellation with large map coordinates.
+    # Drop the dominant normal axis to maximize the area used for ear clipping.
+    # Only the triangulator uses this plane. The renderer gets the original XYZ.
+    local = vertices - vertices[0]
+    normal = np.cross(local, np.roll(local, -1, axis=0)).sum(axis=0)
+    if not np.isfinite(normal).all() or np.linalg.norm(normal) < 1e-10:
+        return []
+    plane = np.delete(local, int(np.argmax(np.abs(normal))), axis=1)
+    return _earclip_triangulation_indices(plane)
+
+
 def _panorama_tri_indices_cached(self, layer, feat, part_index, arr_ring):
 
+    a = np.asarray(arr_ring, dtype=np.float64)
+    if a.ndim != 2 or a.shape[0] < 3 or a.shape[1] not in (2, 3):
+        return []
     try:
         cache=getattr(self,'_panorama_mesh_cache',None)
         if not isinstance(cache,dict):
@@ -5926,23 +5952,24 @@ def _panorama_tri_indices_cached(self, layer, feat, part_index, arr_ring):
         lid=layer.id() if layer is not None else ''
         rev=int(getattr(self,'_layer_cache_versions',{}).get(lid,0))
         fid=int(feat.id()) if feat is not None else -1
-        a=np.asarray(arr_ring,dtype=np.float64)
         n=int(a.shape[0])
-        if n<3: return []
-
-
         key=(lid,rev,fid,int(part_index),n)
+        if a.shape[1] == 3:
+            # Native and relative Z can change without a vector layer revision
+            # (e.g. a different terrain raster or Z scale). Never reuse an XY mesh.
+            key += ('xyz', hash(a.tobytes()))
         hit=cache.get(key)
         if hit is not None: return hit
-        tri=tuple(tuple(int(v) for v in t) for t in (_earclip_triangulation_indices(a) or ()))
+        tri=tuple(tuple(int(v) for v in t) for t in (_panorama_face_indices(a) or ()))
         cache[key]=tri
         if len(cache)>16000:
             for k in list(cache.keys())[:4000]: cache.pop(k,None)
         return tri
     except Exception:
-        return _earclip_triangulation_indices(arr_ring) or []
+        return _panorama_face_indices(a) or []
 
-def _clean_world_polygon_ring(arr_xy, z_vals, eps=1e-7):
+def _clean_world_polygon_ring(arr_xy, z_vals, eps=1e-7, *, keep_vertical=True):
+    """Drop duplicate vertices and the closing point in XYZ, or XY for footprints."""
 
     arr = np.asarray(arr_xy, dtype=np.float64)
     z = np.asarray(z_vals, dtype=np.float64)
@@ -5953,10 +5980,12 @@ def _clean_world_polygon_ring(arr_xy, z_vals, eps=1e-7):
         x, y, zv = float(arr[i,0]), float(arr[i,1]), float(z[i])
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(zv)):
             continue
-        if pts and math.hypot(x - pts[-1][0], y - pts[-1][1]) <= eps:
+        if (pts and math.hypot(x - pts[-1][0], y - pts[-1][1]) <= eps
+                and (not keep_vertical or abs(zv - zz[-1]) <= eps)):
             continue
         pts.append((x,y)); zz.append(zv)
-    if len(pts) >= 2 and math.hypot(pts[0][0]-pts[-1][0], pts[0][1]-pts[-1][1]) <= eps:
+    if (len(pts) >= 2 and math.hypot(pts[0][0]-pts[-1][0], pts[0][1]-pts[-1][1]) <= eps
+            and (not keep_vertical or abs(zz[0] - zz[-1]) <= eps)):
         pts.pop(); zz.pop()
     if len(pts) < 3:
         return np.empty((0, 2), dtype=np.float64), np.empty((0,), dtype=np.float64)

@@ -2,7 +2,7 @@
   <img src="docs/images/qcalview-banner.webp" alt="QCALVIEW - Overlay photos and georeferenced GIS data" width="100%">
 </p>
 
-# QCALVIEW | 40.60
+# QCALVIEW | 40.61
 
 **Visual Simulation & Geomatics for QGIS**
 
@@ -26,6 +26,14 @@ It connects georeferenced photographs and panoramas with GIS data, enabling user
 - Multi-View: compare up to four viewpoint viewers in independent windows or an integrated Quad View.
 - Viewpoint-specific visual settings and composite image export.
 - Interactive calibration aids and monoplotting tools.
+
+## What's new in 40.61
+
+This local test build was modified on 12 December 2026 from QCALVIEW 40.60. It fixes missing vertical faces such as facades, doors, windows and balcony railings in cylindrical and equirectangular previews and exports.
+
+Non-extruded PolygonZ surfaces using absolute or terrain-relative vertex elevations keep distinct vertices along vertical edges. The triangulator selects the coordinate plane with the largest projected area and returns triangle indices into the original 3D face. The panorama cache accounts for changes to resolved elevations. PINHOLE, terrain footprints and extrusion settings keep their existing behavior.
+
+To check the change, use the same viewpoint and a field of view of 60° × 40° in PINHOLE, CYLINDRICAL and EQUIRECT. Disable the full 360° option for the narrow EQUIRECT view. Then test a full panorama and switch back to PINHOLE.
 
 ## Compatibility and reliability fixes
 
@@ -94,7 +102,7 @@ Use the QGIS project vertical CRS or an explicitly configured vertical CRS where
 
 In QGIS, open **Plugins > Manage and Install Plugins** and search for QCALVIEW in the official plugin repository.
 
-Alternatively, download `QCALVIEW-40.60.zip` from the [GitHub release page](https://github.com/Fkzo-Arctan/QCALVIEW/releases/tag/v40.60), then use **Install from ZIP** in the QGIS Plugin Manager. Use the dedicated plugin ZIP, not the automatically generated GitHub source archive.
+For this local test build, choose **Install from ZIP** in the QGIS Plugin Manager and select `QCALVIEW-40.61.zip` directly. Restart QGIS after updating an existing installation. Check that QCALVIEW reports version 40.61.
 
 ## Migrating from 40.22
 
@@ -116,9 +124,7 @@ See [Current limitations](docs/limitations.md). Some advanced tools remain restr
 - [English user manual](docs/USER_MANUAL_EN.md)
 - [French user manual](docs/USER_MANUAL_FR.md)
 - [Licensing notes](docs/LICENSING.md)
-- [Changelog](CHANGELOG.md)
-
-See the changelog for the changes introduced in 40.60 and the 40.60 maintenance update.
+- [Changes in the 40.61 test build](#whats-new-in-4061)
 
 ## Licence
 
