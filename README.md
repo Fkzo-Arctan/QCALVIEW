@@ -29,11 +29,12 @@ It connects georeferenced photographs and panoramas with GIS data, enabling user
 
 ## What's new in 40.61
 
-Fixes missing vertical faces such as facades, doors, windows and balcony railings in cylindrical and equirectangular previews and exports.
+Improved 3D geometry rendering in panoramic projections
+QCALVIEW 40.61 improves the accuracy and consistency of 3D vector geometry rendering in cylindrical and equirectangular projections, across both previews and exports.
+The rendering engine now preserves the spatial integrity of non-extruded PolygonZ geometries, including vertical, inclined and horizontal surfaces. Improved triangulation takes into account the actual orientation of each face and its vertex elevations, supporting both absolute and terrain-relative elevation modes.
+These improvements ensure greater visual consistency when switching between projection modes, across partial and full 360° panoramas.
+Existing PINHOLE rendering, terrain representation and extrusion workflows remain unchanged. No modification of existing datasets or projects is required.
 
-Non-extruded PolygonZ surfaces using absolute or terrain-relative vertex elevations keep distinct vertices along vertical edges. The triangulator selects the coordinate plane with the largest projected area and returns triangle indices into the original 3D face. The panorama cache accounts for changes to resolved elevations. PINHOLE, terrain footprints and extrusion settings keep their existing behavior.
-
-To check the change, use the same viewpoint and a field of view of 60° × 40° in PINHOLE, CYLINDRICAL and EQUIRECT. Disable the full 360° option for the narrow EQUIRECT view. Then test a full panorama and switch back to PINHOLE.
 
 ## Compatibility and reliability fixes
 
