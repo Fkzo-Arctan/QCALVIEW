@@ -29,12 +29,8 @@ It connects georeferenced photographs and panoramas with GIS data, enabling user
 
 ## What's new in 40.61
 
-Improved 3D geometry rendering in panoramic projections
-QCALVIEW 40.61 improves the accuracy and consistency of 3D vector geometry rendering in cylindrical and equirectangular projections, across both previews and exports.
-The rendering engine now preserves the spatial integrity of non-extruded PolygonZ geometries, including vertical, inclined and horizontal surfaces. Improved triangulation takes into account the actual orientation of each face and its vertex elevations, supporting both absolute and terrain-relative elevation modes.
-These improvements ensure greater visual consistency when switching between projection modes, across partial and full 360° panoramas.
-Existing PINHOLE rendering, terrain representation and extrusion workflows remain unchanged. No modification of existing datasets or projects is required.
-
+- Fixed incorrect Z-coordinate handling in cylindrical and equirectangular projections.
+- Fixed viewpoint style display issues when applying QCALVIEW styles to GeoPackage layers.
 
 ## Compatibility and reliability fixes
 
