@@ -2,8 +2,13 @@
 
 All notable changes to the public releases of QCALVIEW are documented here.
 
-## 40.60 - 2026-12-08
+## 40.61
+### Fixed
 
+- Fixed incorrect Z-coordinate handling in cylindrical and equirectangular projections.
+- Fixed viewpoint style display issues when applying QCALVIEW styles to GeoPackage layers.
+
+## 40.60
 ### Added
 
 - Native Z-coordinate support for projected 3D vector geometries, including per-vertex elevations.
