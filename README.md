@@ -9,9 +9,9 @@
 
 **QCALVIEW displays your project’s vector layers in perspective from a viewpoint you choose on the QGIS map.**
 
-Use this view to **align and georeference photos and panoramas**. Fine-tune the camera position, orientation and field of view directly in QGIS until the projected features line up with landmarks in the image.
+Explore the terrain and your **3D geometries** without a photo or background image. Move the viewpoint or edit a feature in QGIS to see how its apparent size and visibility change. Use these perspectives to compare alternatives or create illustrations that complement your maps.
 
-Reuse these camera settings in your **3D software** to recreate the same viewpoint and framing.
+You can also use the projected features to **align and georeference photos and panoramas**. Fine-tune the camera position, orientation and field of view in QGIS until the features line up with landmarks in the image. Reuse these settings in your **3D software** to reproduce the same viewpoint and framing.
 
 <br clear="right">
 
@@ -21,15 +21,15 @@ In QGIS, open **Plugins → Manage and Install Plugins**, search for **QCALVIEW*
 
 To install [QCALVIEW 40.61](https://github.com/Fkzo-Arctan/QCALVIEW/releases/tag/v40.61) manually, download [QCALVIEW-40.61.zip](https://github.com/Fkzo-Arctan/QCALVIEW/releases/download/v40.61/QCALVIEW-40.61.zip) and choose **Install from ZIP** in the same window.
 
-## Calibrate a photo or panorama
+## Explore your data in perspective
 
-1. **Prepare your QGIS project.** Use a projected coordinate system in metres. Load a point layer for your viewpoints, an elevation raster and vector layers showing features you can identify in the image.
+1. **Prepare your QGIS project.** Use a projected coordinate system in metres. Load a point layer for your viewpoints, an elevation raster and the vector layers you want to display.
 2. **Select the terrain.** In QCALVIEW, choose your elevation raster under **Relief → DEM/DSM raster**. This step is required for previews and exports.
-3. **Set the viewpoint.** In **Image / Viewpoint**, select the point representing the camera position and load your photo or panorama. Add your vector layers under **Projected layers**.
-4. **Match the image.** In **Calibration**, choose the projection and adjust the camera height, azimuth, pitch, roll and field of view. Check the alignment across the whole image.
-5. **Save the viewpoint.** Use the saved camera settings to set up your 3D scene. To save the image with the projected layers, choose **Export**.
+3. **Choose a viewpoint.** In **Image / Viewpoint**, select a point and choose **Schematic view**. Add your 2D or 3D vector layers under **Projected layers**.
+4. **Explore the view.** In **Calibration**, set the projection, observer height, orientation and field of view. Enable **Terrain occlusion** to see which features the terrain hides.
+5. **Compare viewpoints.** Use **Multi-View** to compare up to four views. Save the viewpoints to keep their settings or choose **Export** to create an image.
 
-To try a different camera position without moving the original viewpoint, choose **Duplicate as trial…** and then **Move trial on map**.
+**Optional photo calibration.** Load a photo or panorama in **Image / Viewpoint**. To refine the camera position while keeping the original viewpoint, choose **Duplicate as trial…** and then **Move trial on map**. In **Calibration**, adjust the camera angles and field of view and check the alignment across the image.
 
 ## What's new in 40.61
 
