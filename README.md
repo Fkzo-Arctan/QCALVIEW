@@ -29,7 +29,7 @@ It connects georeferenced photographs and panoramas with GIS data, enabling user
 
 ## What's new in 40.61
 
-This local test build was modified on 12 December 2026 from QCALVIEW 40.60. It fixes missing vertical faces such as facades, doors, windows and balcony railings in cylindrical and equirectangular previews and exports.
+Fixes missing vertical faces such as facades, doors, windows and balcony railings in cylindrical and equirectangular previews and exports.
 
 Non-extruded PolygonZ surfaces using absolute or terrain-relative vertex elevations keep distinct vertices along vertical edges. The triangulator selects the coordinate plane with the largest projected area and returns triangle indices into the original 3D face. The panorama cache accounts for changes to resolved elevations. PINHOLE, terrain footprints and extrusion settings keep their existing behavior.
 
